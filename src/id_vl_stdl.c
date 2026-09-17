@@ -275,6 +275,11 @@ static void VL_STDL_SetVideoMode(int mode)
 			QuitF("STDL_SetVideoMode failed: %s", STDL_GetError());
 		if (!STDL_HasHwScroll())
 			Quit("Omnispeak needs an Atari STE or Mega STE: the plain ST has no hardware scrolling.");
+		// Printed from the machine, not inferred. If smooth scrolling
+		// misbehaves on real hardware the first question is whether the
+		// library declined or the hardware disagreed, and those have
+		// different fixes.
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: hardware scroll available\n");
 	}
 	else
 	{
@@ -1293,6 +1298,24 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 	if (scrlY < 0)
 		scrlY = 0;
 	uint8_t *base = surf->page[shown]->pixels + scrlY * surf->stride + (scrlX >> 4) * 8;
+
+	// Which of the sixteen fine offsets this port actually asks for.
+	// The failure mode to expect on real hardware is scrolling that
+	// jumps a whole 16-pixel group with the fine offset stuck, and that
+	// looks the same whether we never request a fine offset (our bug)
+	// or request all sixteen and get none (the library's or the
+	// hardware's). A bitmask of what was requested tells the two apart,
+	// and staring at the screen cannot. 0xFFFF means all sixteen.
+	{
+		static uint16_t fineSeen;
+		static uint16_t fineFrames;
+		fineSeen |= (uint16_t)(1u << (scrlX & 15));
+		if (++fineFrames == 256)
+			CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
+				"VL_STDL: fine scroll offsets requested in 256 frames: 0x%04X\n",
+				(unsigned)fineSeen);
+	}
+
 	if (STDL_SetScrollWindow(base, surf->stride, scrlX & 15) < 0)
 	{
 		static bool warned = false;
