@@ -41,6 +41,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 #include <string.h>
 
 #include <stdl/stdl.h>
+#include "ck_build_id.h"
 
 // mintlib: stack reserved by crt0 before the heap takes the rest of the
 // TPA. The default is too small for the level loader's temporaries.
@@ -286,6 +287,7 @@ static void VL_STDL_SetVideoMode(int mode)
 		// does not care about the CPU clock. Knowing which machine
 		// produced a log is impossible to recover afterwards.
 		const STDL_MachineInfo *mi = STDL_GetMachineInfo();
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: build %s\n", CK_BUILD_ID);
 		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
 			"VL_STDL: hardware scroll available, machine %s, blitter %s, _MCH 0x%08lX\n",
 			mi ? (mi->is_megaste ? "Mega STE" : (mi->is_ste ? "STE" : "not STE-class")) : "unknown",

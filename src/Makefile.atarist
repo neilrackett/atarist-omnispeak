@@ -55,7 +55,7 @@ endif
 # (see STDL's docs/porting.md).
 CFLAGS  = -std=gnu99 -fomit-frame-pointer -fno-strict-aliasing \
           -Wall -Wno-unused-variable -Wno-unused-but-set-variable \
-          -DVL_STDL -I. -I$(STDL)/include $(EXTRA_CFLAGS)
+          -DVL_STDL -I. -I$(OBJDIR) -I$(STDL)/include $(EXTRA_CFLAGS)
 LDLIBS  = $(STDL_LIB) -lm
 
 ifeq ($(DEBUG), 1)
@@ -96,6 +96,31 @@ endif
 
 OBJ := $(IDOBJECTS:%=$(OBJDIR)/%) $(CKOBJECTS:%=$(OBJDIR)/%)
 DEPS := $(OBJ:%.o=%.d)
+
+# Build stamp. The binary logs which commit built it, so a log sent
+# back from real hardware identifies its own binary and a stale file
+# left in ../dist cannot be mistaken for a fresh one.
+#
+# It goes in a generated header rather than a -D on the command line
+# on purpose: make does not notice a changed -D, so a stamp passed
+# that way would itself go stale, which is the exact failure it exists
+# to catch. The header is rewritten only when the value changes, so it
+# does not force a rebuild every time.
+BUILD_ID := $(shell git describe --always --dirty 2>/dev/null || echo unknown)
+BUILD_ID_H := $(OBJDIR)/ck_build_id.h
+
+# Stated explicitly: the first target in the file would otherwise
+# become the default goal, and the stamp rule below sits above `all`.
+.DEFAULT_GOAL := all
+
+$(BUILD_ID_H): FORCE | $(OBJDIR)
+	@echo '#define CK_BUILD_ID "$(BUILD_ID)"' > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
+
+$(OBJDIR)/id_vl_stdl.o: $(BUILD_ID_H)
+
+FORCE:
 
 # GEMDOS 8.3 filename. The debug build gets its own name so the two
 # builds never share an output: a release make after a debug one would
@@ -158,4 +183,4 @@ run:
 
 -include $(DEPS)
 
-.PHONY: all clean run
+.PHONY: all clean run FORCE
