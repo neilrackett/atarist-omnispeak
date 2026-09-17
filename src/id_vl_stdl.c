@@ -279,7 +279,18 @@ static void VL_STDL_SetVideoMode(int mode)
 		// misbehaves on real hardware the first question is whether the
 		// library declined or the hardware disagreed, and those have
 		// different fixes.
-		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: hardware scroll available\n");
+		// Which machine, recorded next to the scroll evidence. On a
+		// Mega STE a near-full fine-offset mask with stuck scrolling
+		// has a third suspect that does not exist on a plain STE: the
+		// 16MHz cache shifts instruction timing against hardware that
+		// does not care about the CPU clock. Knowing which machine
+		// produced a log is impossible to recover afterwards.
+		const STDL_MachineInfo *mi = STDL_GetMachineInfo();
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
+			"VL_STDL: hardware scroll available, machine %s, blitter %s, _MCH 0x%08lX\n",
+			mi ? (mi->is_megaste ? "Mega STE" : (mi->is_ste ? "STE" : "not STE-class")) : "unknown",
+			mi ? (mi->has_blitter ? "yes" : "no") : "unknown",
+			mi ? (unsigned long)mi->mch_cookie : 0UL);
 	}
 	else
 	{
