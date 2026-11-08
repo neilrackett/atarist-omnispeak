@@ -107,7 +107,7 @@ static void IN_STDL_Startup(bool disableJoysticks)
 {
 	in_stdl_joyEnabled = !disableJoysticks;
 	STDL_EnableUNICODE(0);
-	STDL_JoyKeyEmulation(0);
+	STDL_JoystickKeyEmulation(0);
 }
 
 static void IN_STDL_Shutdown(void)
@@ -137,13 +137,13 @@ static void IN_STDL_JoyGetAbs(int joystick, int *x, int *y)
 {
 	int vx = 0, vy = 0;
 	(void)joystick;
-	if (STDL_JoyInputHeld(STDL_JOYKEY_LEFT))
+	if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_LEFT))
 		vx = -1000;
-	else if (STDL_JoyInputHeld(STDL_JOYKEY_RIGHT))
+	else if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_RIGHT))
 		vx = 1000;
-	if (STDL_JoyInputHeld(STDL_JOYKEY_UP))
+	if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_UP))
 		vy = -1000;
-	else if (STDL_JoyInputHeld(STDL_JOYKEY_DOWN))
+	else if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_DOWN))
 		vy = 1000;
 	if (x)
 		*x = vx;
@@ -155,8 +155,9 @@ static void IN_STDL_JoyGetAbs(int joystick, int *x, int *y)
 // (jump = 0, pogo = 1, fire = 2, menu = 3, status = 4). An ST joystick
 // has only the first; a pad through an Xpad provider has them all.
 static const int in_stdl_buttonInputs[] = {
-	STDL_JOYKEY_FIRE, STDL_JOYKEY_EAST, STDL_JOYKEY_WEST, STDL_JOYKEY_NORTH,
-	STDL_JOYKEY_START, STDL_JOYKEY_SELECT, STDL_JOYKEY_TL, STDL_JOYKEY_TR};
+	STDL_JOYSTICK_FIRE, STDL_JOYSTICK_EAST, STDL_JOYSTICK_WEST,
+	STDL_JOYSTICK_NORTH, STDL_JOYSTICK_START, STDL_JOYSTICK_SELECT,
+	STDL_JOYSTICK_TL, STDL_JOYSTICK_TR};
 
 static const char *in_stdl_buttonNames[] = {
 	"Fire / A", "B", "X", "Y", "Start", "Select", "L", "R"};
@@ -168,7 +169,7 @@ static uint16_t IN_STDL_JoyGetButtons(int joystick)
 	uint16_t mask = 0;
 	(void)joystick;
 	for (int i = 0; i < IN_STDL_NUM_BUTTONS; ++i)
-		if (STDL_JoyInputHeld(in_stdl_buttonInputs[i]))
+		if (STDL_JoystickInputHeld(0, in_stdl_buttonInputs[i]))
 			mask |= (uint16_t)(1 << i);
 	return mask;
 }
@@ -176,7 +177,7 @@ static uint16_t IN_STDL_JoyGetButtons(int joystick)
 static const char *IN_STDL_JoyGetName(int joystick)
 {
 	(void)joystick;
-	return STDL_HavePad() ? "Controller" : "Joystick";
+	return STDL_HasPad(0) ? "Controller" : "Joystick";
 }
 
 static const char *IN_STDL_JoyGetButtonName(int joystick, int index)
