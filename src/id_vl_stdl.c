@@ -24,7 +24,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
 // 336x224 pair of pages that the game scrolls by moving their base
 // pointers, and the hardware shows a 320x200 window of the active one
 // through the STE's video base, LINEWIDTH and HSCROLL registers (STDL's
-// hardware-scroll module). Surfaces are ST interleaved planar - four
+// hardware-scroll module). A machine without those registers (a plain
+// ST, a TT, a Falcon) draws into a single page that is never shown, and
+// present copies its window into STDL's own screen pages and flips, as
+// the SDL backends do. Surfaces are ST interleaved planar - four
 // consecutive plane words per 16 pixels - so 16x16 tiles, bitmaps and
 // sprites are converted once at cache time (id_vl_stdl.h) and blitted
 // with word operations; 8x8 tiles, fonts and the intro's monochrome
@@ -58,8 +61,12 @@ typedef struct VL_STDL_Surface
 	VL_SurfaceUsage use;
 	int w, h;
 	int groups, stride;
-	// page[1] and the blocks exist for the front buffer only. A page's
-	// pixel pointer drifts inside its block between lo and hi.
+	// page[1] exists for the STE's front buffer only, and the blocks for
+	// the front buffer and the tile buffer. A page's pixel pointer
+	// drifts inside its block between lo and hi.
+	// pages is 2 for the front buffer on the STE and 1 for everything
+	// else, the front buffer presented by copy included.
+	int pages;
 	STDL_Surface *page[2];
 	uint8_t *block[2];
 	uint8_t *lo[2];
@@ -72,8 +79,21 @@ typedef struct VL_STDL_Surface
 } VL_STDL_Surface;
 
 // STDL's own screen surface: the palette registers are programmed
-// through it, nothing is ever drawn on it.
+// through it. On the STE nothing is drawn on it; presenting by copy
+// draws each frame's window into it.
 static STDL_Surface *vl_stdl_screen;
+
+// Set at the mode set on a machine without the STE's scroll registers.
+// The front buffer is then one page, never on screen, so drawing never
+// waits for a flip; present copies its 320x200 window into STDL's pages
+// (ST RAM, so a front buffer in TT-RAM is fine) and flips.
+// vl_stdl_copyStep is the window's horizontal step: 1 where a shifted
+// copy is cheap, 16 where it is not. In Hatari (SCRLCOST, STDL v1.39.0)
+// a plain ST's CPU copies a window on its groups in 20.7ms and one off
+// them in 80-164ms; a BLiTTER takes any x in about 17.5ms, and a TT's
+// 68030 4.2-10.9ms.
+static bool vl_stdl_copyPresent;
+static int vl_stdl_copyStep;
 
 // Set by present when a page flip has been requested: the page we are
 // about to draw into may still be on screen until STDL has programmed
@@ -265,17 +285,37 @@ void VL_STDL_PokeTile8(uint8_t *sprite, int bw, int col, int row, const uint8_t 
 // Backend: mode and surfaces
 // ===================================================================
 
+static const char *VL_STDL_MachineName(const STDL_MachineInfo *mi)
+{
+	if (!mi)
+		return "unknown";
+	if (mi->is_tt)
+		return "TT";
+	if (mi->is_falcon)
+		return "Falcon";
+	if (mi->is_megaste)
+		return "Mega STE";
+	if (mi->is_ste)
+		return "STE";
+	return "ST";
+}
+
 static void VL_STDL_SetVideoMode(int mode)
 {
 	if (mode == 0xD)
 	{
 		if (STDL_Init(STDL_INIT_VIDEO | STDL_INIT_JOYSTICK) < 0)
 			QuitF("STDL_Init failed: %s", STDL_GetError());
-		vl_stdl_screen = STDL_SetVideoMode(320, 200, 4, 0);
+		const STDL_MachineInfo *mi = STDL_GetMachineInfo();
+		// Without the STE's scroll registers, present copies. A third
+		// page lets a frame longer than a VBL start drawing at once
+		// rather than wait for the flip (STDL_Flip); without the 32K of
+		// ST RAM for it STDL double-buffers and the log says so.
+		vl_stdl_copyPresent = !STDL_HasHwScroll();
+		vl_stdl_copyStep = (mi && (mi->has_blitter || mi->cpu >= 20)) ? 1 : 16;
+		vl_stdl_screen = STDL_SetVideoMode(320, 200, 4, vl_stdl_copyPresent ? STDL_TRIPLEBUF : 0);
 		if (!vl_stdl_screen)
 			QuitF("STDL_SetVideoMode failed: %s", STDL_GetError());
-		if (!STDL_HasHwScroll())
-			Quit("Omnispeak needs an Atari STE or Mega STE: the plain ST has no hardware scrolling.");
 		// Printed from the machine, not inferred. If smooth scrolling
 		// misbehaves on real hardware the first question is whether the
 		// library declined or the hardware disagreed, and those have
@@ -286,13 +326,22 @@ static void VL_STDL_SetVideoMode(int mode)
 		// 16MHz cache shifts instruction timing against hardware that
 		// does not care about the CPU clock. Knowing which machine
 		// produced a log is impossible to recover afterwards.
-		const STDL_MachineInfo *mi = STDL_GetMachineInfo();
 		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: build %s\n", CK_BUILD_ID);
-		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
-			"VL_STDL: hardware scroll available, machine %s, blitter %s, _MCH 0x%08lX\n",
-			mi ? (mi->is_megaste ? "Mega STE" : (mi->is_ste ? "STE" : "not STE-class")) : "unknown",
-			mi ? (mi->has_blitter ? "yes" : "no") : "unknown",
-			mi ? (unsigned long)mi->mch_cookie : 0UL);
+		if (vl_stdl_copyPresent)
+			CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
+				"VL_STDL: no hardware scroll, presenting by copy in %spx steps, %s-buffered; machine %s, blitter %s, cpu %u, _MCH 0x%08lX\n",
+				vl_stdl_copyStep == 1 ? "1" : "16",
+				(vl_stdl_screen->flags & STDL_TRIPLEBUF) ? "triple" : "double",
+				VL_STDL_MachineName(mi),
+				mi ? (mi->has_blitter ? "yes" : "no") : "unknown",
+				mi ? (unsigned)mi->cpu : 0u,
+				mi ? (unsigned long)mi->mch_cookie : 0UL);
+		else
+			CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
+				"VL_STDL: hardware scroll available, machine %s, blitter %s, _MCH 0x%08lX\n",
+				VL_STDL_MachineName(mi),
+				mi ? (mi->has_blitter ? "yes" : "no") : "unknown",
+				mi ? (unsigned long)mi->mch_cookie : 0UL);
 	}
 	else
 	{
@@ -312,11 +361,12 @@ static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
 	surf->h = h;
 	surf->groups = (w + 15) >> 4;
 	surf->stride = surf->groups * 8;
+	surf->pages = (usage == VL_SurfaceUsage_FrontBuffer && !vl_stdl_copyPresent) ? 2 : 1;
 
 	if (usage == VL_SurfaceUsage_FrontBuffer)
 	{
 		size_t pageBytes = (size_t)surf->stride * h;
-		for (int p = 0; p < 2; ++p)
+		for (int p = 0; p < surf->pages; ++p)
 		{
 			// The block is a whole page plus slack either side, aligned
 			// to a group so drifted pointers stay group aligned.
@@ -383,7 +433,7 @@ static long VL_STDL_GetSurfaceMemUse(void *surface)
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
 	long page = (long)surf->stride * surf->h;
 	if (surf->use == VL_SurfaceUsage_FrontBuffer)
-		return 2 * (page + 2 * VL_STDL_SLACK);
+		return surf->pages * (page + 2 * VL_STDL_SLACK);
 	return surf->canDrift ? page + 2 * VL_STDL_SLACK : page;
 }
 
@@ -1236,12 +1286,12 @@ static void VL_STDL_ScrollSurface(void *surface, int x, int y)
 
 	if (surf->use == VL_SurfaceUsage_FrontBuffer)
 	{
-		// Move the logical origin of both pages by moving their base
-		// pointers, copying a page back to the other end of its block
+		// Move the logical origin of every page by moving its base
+		// pointer, copying a page back to the other end of its block
 		// when the pointer would leave it.
 		ptrdiff_t shift = (ptrdiff_t)(x >> 4) * 8 + (ptrdiff_t)y * surf->stride;
 		size_t pageBytes = (size_t)surf->stride * surf->h;
-		for (int p = 0; p < 2; ++p)
+		for (int p = 0; p < surf->pages; ++p)
 		{
 			uint8_t *newBase = surf->page[p]->pixels + shift;
 			uint8_t *hi = surf->lo[p] + 2 * VL_STDL_SLACK;
@@ -1272,13 +1322,40 @@ static void VL_STDL_ScrollSurface(void *surface, int x, int y)
 	}
 }
 
+// Present without scroll registers: copy the window into STDL's back
+// page and flip. The copy rewrites the whole screen, so nothing on it
+// needs restoring, and the page drawn is never on screen.
+static void VL_STDL_CopyPresent(VL_STDL_Surface *surf, int scrlX, int scrlY)
+{
+	int x = scrlX;
+	if (vl_stdl_copyStep > 1)
+	{
+		// To the nearest group, so the picture sits within 8 pixels of
+		// where the game put it rather than up to 15 to one side. The
+		// page is a group wider than the screen, so both neighbours are
+		// inside it.
+		x = (x + 8) & ~15;
+		if (x + 320 > surf->w)
+			x -= 16;
+		if (x < 0)
+			x = 0;
+	}
+	STDL_Rect src;
+	src.x = (int16_t)x;
+	src.y = (int16_t)scrlY;
+	src.w = 320;
+	src.h = 200;
+	STDL_BlitSurface(surf->page[0], &src, STDL_GetVideoSurface(), NULL);
+	STDL_Flip();
+}
+
 static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuffered)
 {
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
 	if (surf->use != VL_SurfaceUsage_FrontBuffer)
 		return;
 
-	if (!singleBuffered)
+	if (!singleBuffered && surf->pages == 2)
 		surf->activePage ^= 1;
 
 #ifdef CK_STDL_PROFILE
@@ -1305,12 +1382,10 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 	}
 #endif
 
-	int shown = VL_STDL_ShownPage(surf);
 	if (scrlX < 0)
 		scrlX = 0;
 	if (scrlY < 0)
 		scrlY = 0;
-	uint8_t *base = surf->page[shown]->pixels + scrlY * surf->stride + (scrlX >> 4) * 8;
 
 	// Which of the sixteen fine offsets this port actually asks for.
 	// The failure mode to expect on real hardware is scrolling that
@@ -1329,6 +1404,14 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 				(unsigned)fineSeen);
 	}
 
+	if (vl_stdl_copyPresent)
+	{
+		VL_STDL_CopyPresent(surf, scrlX, scrlY);
+		return;
+	}
+
+	int shown = VL_STDL_ShownPage(surf);
+	uint8_t *base = surf->page[shown]->pixels + scrlY * surf->stride + (scrlX >> 4) * 8;
 	if (STDL_SetScrollWindow(base, surf->stride, scrlX & 15) < 0)
 	{
 		static bool warned = false;
@@ -1356,14 +1439,15 @@ static int VL_STDL_GetActiveBufferId(void *surface)
 static int VL_STDL_GetNumBuffers(void *surface)
 {
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
-	return (surf->use == VL_SurfaceUsage_FrontBuffer) ? 2 : 1;
+	return surf->pages;
 }
 
-// Copy the page on screen into the page being drawn.
+// Copy the page on screen into the page being drawn. With one page
+// there is nothing to copy, as in the SDL backends.
 static void VL_STDL_SyncBuffers(void *surface)
 {
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
-	if (surf->use != VL_SurfaceUsage_FrontBuffer)
+	if (surf->pages < 2)
 		return;
 	VL_STDL_Writable(surf);
 	STDL_BlitSurface(surf->page[VL_STDL_ShownPage(surf)], NULL, surf->page[surf->activePage], NULL);
@@ -1375,7 +1459,7 @@ static void VL_STDL_UpdateRect(void *surface, int x, int y, int w, int h)
 {
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
 	STDL_Rect srect, drect;
-	if (surf->use != VL_SurfaceUsage_FrontBuffer)
+	if (surf->pages < 2)
 		return;
 	srect.x = (int16_t)x;
 	srect.y = (int16_t)y;

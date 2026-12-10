@@ -1,6 +1,7 @@
 # Omnispeak for the Atari STE
 
-Commander Keen 4-6 (Omnispeak) on the Atari STE and Mega STE, built on
+Commander Keen 4-6 (Omnispeak) on the Atari STE and Mega STE, and on a
+plain ST and a TT without the STE's scroll registers, built on
 [STDL](https://github.com/neilrackett/atarist-stdl), the planar-native
 SDL 1.2 subset for the ST. Work in progress: Keen 4 plays from the
 intro through the menus, the world map and the levels; sound is a
@@ -8,10 +9,20 @@ square-wave approximation and there is no music yet.
 
 ## Requirements
 
-- An Atari STE or Mega STE. The plain ST has no hardware scrolling
-  (the port uses the STE's video base, LINEWIDTH and HSCROLL registers
-  for Keen's smooth scrolling) and is refused at start-up.
-- 4MB recommended; 1MB is untested.
+- An Atari STE or Mega STE for the best result: Keen's smooth
+  scrolling uses the STE's video base, LINEWIDTH and HSCROLL
+  registers, at no cost to the frame.
+- A plain ST, a Mega ST or a TT also runs it. They have no such
+  registers, so each frame's 320x200 window is copied into the screen
+  instead. A TT copies it at any pixel, so its scrolling is as smooth
+  as an STE's. A plain ST copies it in 16-pixel steps across (up and
+  down stays smooth), because copying it off those steps takes its
+  CPU 80-164 ms a frame against 21; a machine with a BLiTTER, such as
+  a Mega ST, copies at any pixel in about 18 ms. A Falcon takes the
+  same path as a TT but has not been tried.
+- 4MB. In Hatari 2MB runs out of memory before the first demo and
+  1MB goes back to the desktop. A TT's TT-RAM counts: the program
+  loads and allocates there when it can.
 - A hard disk or emulated GEMDOS drive holding the game files.
 
 ## Installing
@@ -64,11 +75,14 @@ Without the submodule the Makefile falls back to a sibling checkout
 the parent of both mounted
 (`ST_WORKING_FOLDER=$PWD stcmd make -C atarist-omnispeak/src ...`).
 
-Testing defaults to a plain STE, the slowest supported machine:
-`make -f Makefile.atarist run` launches Hatari with `--machine ste`,
-and `MACHINE=megaste` overrides it. Measure on both, but treat the
-plain STE as the number that matters, since a Mega STE is about twice
-as fast and will flatter anything measured only there.
+Testing defaults to a plain STE: `make -f Makefile.atarist run`
+launches Hatari with `--machine ste`, and `MACHINE=megaste` overrides
+it. Measure on both, but treat the plain STE as the number that
+matters, since a Mega STE is about twice as fast and will flatter
+anything measured only there. `MACHINE=st` and `MACHINE=tt` run the
+copying display instead (a TT wants a 512K TOS image, such as EmuTOS's
+`etos512uk.img`, in Hatari's configuration). The log's `VL_STDL:` lines
+say which display a run used.
 
 `DEBUG=1` builds `KEEND.TOS` with `-g -O1` and traces log messages to
 the console; `EXTRA_CFLAGS=-DCK_STDL_PROFILE` adds a frame-rate,
@@ -132,6 +146,22 @@ Hatari on the host.
   display itself updates every vertical blank (STDL arms the STE video
   base early so a scroll is on screen at the next blank rather than the
   one after).
+
+  The machines that copy the window, against an STE, over the attract
+  loop's first 20 demos in Hatari (a demo draws the same frames on
+  every machine; level loads left out):
+
+  | Machine | Display | ms a frame | present (with any copy) |
+  | --- | --- | --- | --- |
+  | Plain STE | hardware scroll | 72.5 | 2.7 |
+  | Plain ST | copy, 16-pixel steps | 91.1 | 25.1 |
+  | Plain ST with a BLiTTER | copy, any pixel | 87.6 | 21.5 |
+  | TT (first two demos) | copy, any pixel | 49 | 7-9 |
+
+  The copying machines draw into a single page, so they redraw about
+  half the tiles an STE does. The TT spends 32-37 ms of its frame
+  waiting for the demo's fixed pace of three tics a frame, so its real
+  rate in play is higher than a demo shows.
 - The refresh manager clamps elapsed time to `rf_maxTics` tics of its
   70 Hz clock, so with the stock value of 5 a frame slower than 14 fps
   makes the game run in slow motion rather than merely less smoothly.
