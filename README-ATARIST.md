@@ -50,7 +50,7 @@ X (fire), Y, Start and Select as Keen's buttons 1-5.
 
 Cross-compiles with `m68k-atari-mint-gcc` via
 [atarist-toolkit-docker](https://github.com/sidecartridge/atarist-toolkit-docker).
-STDL comes from the `stdl/` submodule (pinned at v1.23.2; v1.14.0 brought
+STDL comes from the `stdl/` submodule (pinned at v1.39.0; v1.14.0 brought
 the hardware-scroll module, the tone device and the OPL translator) and is built into `stdl/libstdl.a`
 automatically:
 
