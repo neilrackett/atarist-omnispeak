@@ -42,6 +42,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <stdlib.h>
 #include <string.h>
+#include <osbind.h>
 
 #include <stdl/stdl.h>
 #include "ck_build_id.h"
@@ -69,6 +70,9 @@ typedef struct VL_STDL_Surface
 	int pages;
 	STDL_Surface *page[2];
 	uint8_t *block[2];
+	// Set for a block that came from GEMDOS's ST RAM (Mxalloc), not
+	// malloc, so it goes back with Mfree.
+	bool stRam[2];
 	uint8_t *lo[2];
 	// Set for a surface big enough to be worth scrolling by moving its
 	// origin rather than its contents (the tile buffer). page[0]'s
@@ -94,6 +98,10 @@ static STDL_Surface *vl_stdl_screen;
 // 68030 4.2-10.9ms.
 static bool vl_stdl_copyPresent;
 static int vl_stdl_copyStep;
+// Set where the 1-pixel step rests on the BLiTTER (a 68000 with one).
+// STDL hands the BLiTTER nothing above the top of ST RAM, so the page it
+// copies from has to be in ST RAM (VL_STDL_PlaceForBlitter).
+static bool vl_stdl_copyByBlitter;
 
 // Set by present when a page flip has been requested: the page we are
 // about to draw into may still be on screen until STDL has programmed
@@ -313,6 +321,12 @@ static void VL_STDL_SetVideoMode(int mode)
 		// ST RAM for it STDL double-buffers and the log says so.
 		vl_stdl_copyPresent = !STDL_HasHwScroll();
 		vl_stdl_copyStep = (mi && (mi->has_blitter || mi->cpu >= 20)) ? 1 : 16;
+		vl_stdl_copyByBlitter = vl_stdl_copyPresent && mi && mi->has_blitter && mi->cpu < 20;
+#ifdef VL_STDL_TEST_STRAM
+		// Hatari cannot give a 68000 alt-RAM, so the test runs the move
+		// on its TT, whose heap is in TT-RAM (--ttram).
+		vl_stdl_copyByBlitter = vl_stdl_copyPresent;
+#endif
 		vl_stdl_screen = STDL_SetVideoMode(320, 200, 4, vl_stdl_copyPresent ? STDL_TRIPLEBUF : 0);
 		if (!vl_stdl_screen)
 			QuitF("STDL_SetVideoMode failed: %s", STDL_GetError());
@@ -351,6 +365,79 @@ static void VL_STDL_SetVideoMode(int mode)
 	}
 }
 
+static long VL_STDL_ReadPhystop(void)
+{
+	return *(volatile long *)0x42EL;
+}
+
+// Whether [p, p + bytes) is below phystop, the top of ST RAM.
+static bool VL_STDL_InStRam(const void *p, size_t bytes)
+{
+	unsigned long top = (unsigned long)Supexec(VL_STDL_ReadPhystop);
+	return (unsigned long)p + bytes <= top;
+}
+
+// A block of ST RAM, or NULL, as STDL's own stdl_stram_alloc gets one:
+// Mxalloc mode 0, which arrived with GEMDOS 0.19 (TOS 1.04; nothing
+// older has alt-RAM to avoid), and the block checked against phystop
+// rather than trusted, as the mode is only a request.
+static uint8_t *VL_STDL_AllocStRam(size_t bytes)
+{
+#if defined(VL_STDL_TEST_STRAM) && VL_STDL_TEST_STRAM == 2
+	// The test of the fallback: as if no ST RAM were left.
+	return NULL;
+#endif
+	if (Sversion() < 0x1900)
+		return NULL;
+	long p = Mxalloc((long)bytes, 0);
+	if (p <= 0)
+		return NULL;
+	if (!VL_STDL_InStRam((const void *)p, bytes))
+	{
+		Mfree(p);
+		return NULL;
+	}
+	return (uint8_t *)p;
+}
+
+// Where the BLiTTER copies the window (vl_stdl_copyByBlitter), its page
+// has to be in ST RAM, or STDL gives a copy off the 16-pixel groups to
+// the CPU at 80-164ms a frame. KEEN.TOS mallocs from alt-RAM on a
+// machine that has some (prgflags 0x7), so a page malloc put there is
+// moved into ST RAM; with no ST RAM for it, the window steps by 16
+// instead. A machine without alt-RAM keeps malloc's block as it was.
+static void VL_STDL_PlaceForBlitter(VL_STDL_Surface *surf, size_t bytes)
+{
+	static bool logged = false;
+	const char *where = "in ST RAM";
+	int step = 1;
+	if (!VL_STDL_InStRam(surf->block[0], bytes))
+	{
+		uint8_t *st = VL_STDL_AllocStRam(bytes);
+		if (st)
+		{
+			free(surf->block[0]);
+			surf->block[0] = st;
+			surf->stRam[0] = true;
+			where = "moved from alt-RAM to ST RAM";
+		}
+		else
+		{
+			where = "in alt-RAM with no ST RAM for it";
+			step = 16;
+		}
+	}
+#ifdef VL_STDL_TEST_STRAM
+	logged = false; // every placement, as the attract loop makes two a cycle
+#endif
+	if (!logged || step != vl_stdl_copyStep)
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
+			"VL_STDL: screen page at 0x%08lX, %s: the window moves in %dpx steps\n",
+			(unsigned long)surf->block[0], where, step);
+	logged = true;
+	vl_stdl_copyStep = step;
+}
+
 static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
 {
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)calloc(1, sizeof(VL_STDL_Surface));
@@ -374,6 +461,8 @@ static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
 			surf->block[p] = (uint8_t *)malloc(blockBytes);
 			if (!surf->block[p])
 				Quit("VL_STDL_CreateSurface: out of memory for a screen page");
+			if (vl_stdl_copyByBlitter)
+				VL_STDL_PlaceForBlitter(surf, blockBytes);
 			memset(surf->block[p], 0, blockBytes);
 			surf->lo[p] = (uint8_t *)(((uintptr_t)surf->block[p] + 7) & ~(uintptr_t)7);
 			surf->page[p] = STDL_CreateSurfaceFrom(surf->lo[p] + VL_STDL_SLACK, w, h, surf->stride, NULL, 0);
@@ -423,7 +512,10 @@ static void VL_STDL_DestroySurface(void *surface)
 	{
 		if (surf->page[p])
 			STDL_FreeSurface(surf->page[p]);
-		free(surf->block[p]);
+		if (surf->stRam[p])
+			Mfree(surf->block[p]);
+		else
+			free(surf->block[p]);
 	}
 	free(surf);
 }

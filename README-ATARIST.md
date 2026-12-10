@@ -18,8 +18,10 @@ square-wave approximation and there is no music yet.
   as an STE's. A plain ST copies it in 16-pixel steps across (up and
   down stays smooth), because copying it off those steps takes its
   CPU 80-164 ms a frame against 21; a machine with a BLiTTER, such as
-  a Mega ST, copies at any pixel in about 18 ms. A Falcon takes the
-  same path as a TT but has not been tried.
+  a Mega ST, copies at any pixel in about 18 ms. The BLiTTER can only
+  reach ST RAM, so on such a machine with alt-RAM the game moves its
+  screen page into ST RAM, and steps by 16 pixels if there is no room
+  there. A Falcon takes the same path as a TT but has not been tried.
 - 4MB. In Hatari 2MB runs out of memory before the first demo and
   1MB goes back to the desktop. A TT's TT-RAM counts: the program
   loads and allocates there when it can.
@@ -82,7 +84,11 @@ matters, since a Mega STE is about twice as fast and will flatter
 anything measured only there. `MACHINE=st` and `MACHINE=tt` run the
 copying display instead (a TT wants a 512K TOS image, such as EmuTOS's
 `etos512uk.img`, in Hatari's configuration). The log's `VL_STDL:` lines
-say which display a run used.
+say which display a run used. Hatari cannot give a 68000 alt-RAM, so
+the move of the screen page into ST RAM is tested on its TT with TT-RAM
+(`--ttram 8 --addr24 off`): `EXTRA_CFLAGS=-DVL_STDL_TEST_STRAM=1` takes
+that path there and logs each move, and `=2` acts as if no ST RAM were
+left, so the window steps by 16.
 
 `DEBUG=1` builds `KEEND.TOS` with `-g -O1` and traces log messages to
 the console; `EXTRA_CFLAGS=-DCK_STDL_PROFILE` adds a frame-rate,
