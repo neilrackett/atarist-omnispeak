@@ -100,7 +100,8 @@ static bool vl_stdl_copyPresent;
 static int vl_stdl_copyStep;
 // Set where the 1-pixel step rests on the BLiTTER (a 68000 with one).
 // STDL hands the BLiTTER nothing above the top of ST RAM, so the page it
-// copies from has to be in ST RAM (VL_STDL_PlaceForBlitter).
+// copies from has to be in ST RAM (VL_STDL_PlaceInStRam), or the window
+// steps by 16.
 static bool vl_stdl_copyByBlitter;
 
 // Set by present when a page flip has been requested: the page we are
@@ -400,42 +401,46 @@ static uint8_t *VL_STDL_AllocStRam(size_t bytes)
 	return (uint8_t *)p;
 }
 
-// Where the BLiTTER copies the window (vl_stdl_copyByBlitter), its page
-// has to be in ST RAM, or STDL gives a copy off the 16-pixel groups to
-// the CPU at 80-164ms a frame. KEEN.TOS mallocs from alt-RAM on a
-// machine that has some (prgflags 0x7), so a page malloc put there is
-// moved into ST RAM; with no ST RAM for it, the window steps by 16
-// instead. A machine without alt-RAM keeps malloc's block as it was.
-static void VL_STDL_PlaceForBlitter(VL_STDL_Surface *surf, size_t bytes)
+// Puts block p of the front buffer in ST RAM if malloc did not, and says
+// whether it is there. KEEN.TOS mallocs from alt-RAM on a machine that has
+// some (prgflags 0x7), and two readers of the front buffer can see only ST
+// RAM: the STE's Shifter, which shows the hardware-scroll pages (in alt-RAM
+// it would show whatever ST RAM sits at the aliased address), and the
+// BLiTTER, which STDL refuses anything above phystop (the copy then goes
+// to the CPU, 80-164ms a frame off the 16-pixel groups). A machine without
+// alt-RAM keeps malloc's block as it was.
+static bool VL_STDL_PlaceInStRam(VL_STDL_Surface *surf, int p, size_t bytes)
 {
-	static bool logged = false;
+	bool inStRam = VL_STDL_InStRam(surf->block[p], bytes);
+#if defined(VL_STDL_TEST_STRAM) && VL_STDL_TEST_STRAM == 3
+	// The test of the move on an ST or an STE, which Hatari cannot give
+	// alt-RAM: every block malloc gives is taken to be in it.
+	inStRam = false;
+#endif
 	const char *where = "in ST RAM";
-	int step = 1;
-	if (!VL_STDL_InStRam(surf->block[0], bytes))
+	if (!inStRam)
 	{
 		uint8_t *st = VL_STDL_AllocStRam(bytes);
 		if (st)
 		{
-			free(surf->block[0]);
-			surf->block[0] = st;
-			surf->stRam[0] = true;
+			free(surf->block[p]);
+			surf->block[p] = st;
+			surf->stRam[p] = true;
+			inStRam = true;
 			where = "moved from alt-RAM to ST RAM";
 		}
 		else
-		{
-			where = "in alt-RAM with no ST RAM for it";
-			step = 16;
-		}
+			where = "in alt-RAM, with no ST RAM for it";
 	}
+	static const char *lastWhere = NULL;
 #ifdef VL_STDL_TEST_STRAM
-	logged = false; // every placement, as the attract loop makes two a cycle
+	lastWhere = NULL; // every placement, as the attract loop makes two a cycle
 #endif
-	if (!logged || step != vl_stdl_copyStep)
-		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL,
-			"VL_STDL: screen page at 0x%08lX, %s: the window moves in %dpx steps\n",
-			(unsigned long)surf->block[0], where, step);
-	logged = true;
-	vl_stdl_copyStep = step;
+	if (where != lastWhere)
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: screen page at 0x%08lX, %s\n",
+			(unsigned long)surf->block[p], where);
+	lastWhere = where;
+	return inStRam;
 }
 
 static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
@@ -461,8 +466,13 @@ static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
 			surf->block[p] = (uint8_t *)malloc(blockBytes);
 			if (!surf->block[p])
 				Quit("VL_STDL_CreateSurface: out of memory for a screen page");
-			if (vl_stdl_copyByBlitter)
-				VL_STDL_PlaceForBlitter(surf, blockBytes);
+			if (!vl_stdl_copyPresent)
+			{
+				if (!VL_STDL_PlaceInStRam(surf, p, blockBytes))
+					Quit("Sorry, there is not enough ST RAM free for the screen.");
+			}
+			else if (vl_stdl_copyByBlitter)
+				vl_stdl_copyStep = VL_STDL_PlaceInStRam(surf, p, blockBytes) ? 1 : 16;
 			memset(surf->block[p], 0, blockBytes);
 			surf->lo[p] = (uint8_t *)(((uintptr_t)surf->block[p] + 7) & ~(uintptr_t)7);
 			surf->page[p] = STDL_CreateSurfaceFrom(surf->lo[p] + VL_STDL_SLACK, w, h, surf->stride, NULL, 0);
