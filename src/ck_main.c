@@ -42,6 +42,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <stdio.h>
 #ifdef VL_STDL
 #include <stdl/stdl.h>
+#include <osbind.h>
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -505,8 +506,39 @@ extern bool ck6_creatureQuestionDone;
 
 const char *ck_episodeFile = NULL;
 
+#ifdef VL_STDL
+// The free memory, in K, that the game needs at start-up. An STE ran the
+// attract loop for 53 demos with 2,198K free and quit within 8 with
+// 2,134K; this leaves room for bigger levels than the demos'. A 4MB
+// machine starts with about 3,280K free.
+#define CK_STDL_MIN_FREE_K 2400
+
+// The largest free blocks of ST RAM and alt-RAM, in bytes. Mxalloc
+// arrived with GEMDOS 0.19 (TOS 1.04); nothing older has alt-RAM.
+static long CK_STDL_FreeMemory(void)
+{
+	if (Sversion() < 0x1900)
+		return Malloc(-1);
+	return Mxalloc(-1, 0) + Mxalloc(-1, 1);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
+#ifdef VL_STDL
+	long freeK = CK_STDL_FreeMemory() / 1024;
+	if (freeK < CK_STDL_MIN_FREE_K)
+	{
+		// Each line fits the 40 columns of an ST Low console.
+		printf("\nSorry, this game needs 4MB RAM.\n"
+		       "(It needs %dK free; there is %ldK.)\n\n"
+		       "Press any key to return to the desktop.\n",
+			CK_STDL_MIN_FREE_K, freeK);
+		fflush(stdout);
+		Cnecin();
+		return 1;
+	}
+#endif
 	// Send the cmd-line args to the User Manager.
 	us_argc = argc;
 	us_argv = (const char **)argv;
