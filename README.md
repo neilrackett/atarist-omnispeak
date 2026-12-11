@@ -8,7 +8,7 @@ Commander Keen 4-6 for the Atari ST, by [Neil Rackett](https://neilrackett.com/a
 
 _Commander Keen in Goodbye, Galaxy!_ (id Software, 1991) is finally available on the Atari ST, thanks to this native port of the brilliant [Omnispeak](https://github.com/sulix/omnispeak) project, David Gow's open-source reimplementation of the Keen 4-6 engine.
 
-It uses hardware scrolling if it's supported and a blitter or software fallback when it's not, and was built using [STDL](https://neilrackett/atarist/atarist-stdl).
+It uses hardware scrolling if it's supported and a blitter or software fallback when it's not, and was built using [STDL](https://neilrackett.com/atarist/atarist-stdl).
 
 ## Requirements
 
@@ -19,7 +19,7 @@ It uses hardware scrolling if it's supported and a blitter or software fallback 
 
 ## Installing
 
-1. Download `KEEN.ZIP` from the [release page](https://github.com/neilrackett/atarist-omnispeak/releases/tag/latest).
+1. Download `KEEN.ZIP` from the [release page](https://neilrackett.com/atarist/atarist-omnispeak).
 2. Add the game's data files, `EGAGRAPH.CK4`, `GAMEMAPS.CK4` and `AUDIO.CK4` from [Keen 4 shareware episode](https://davidgow.net/keen/4keen14.zip). 
 3. Run `KEEN.TOS`.
 
