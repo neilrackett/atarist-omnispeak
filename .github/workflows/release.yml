@@ -1,0 +1,113 @@
+name: Release
+
+# Rolling release: build the Atari ST version, move the "latest" tag onto
+# the commit, and replace KEEN.ZIP on the "latest" release. The release's
+# title and text are left exactly as they are (`gh release upload`
+# touches files only), and the file's name never changes, so a download
+# link handed to someone keeps working.
+
+on:
+  # Anything landing on main is a release: a merge, or a direct push. Tag
+  # pushes do not match a branch filter, so the tag this workflow moves
+  # cannot trigger it again.
+  push:
+    branches:
+      - main
+    # A prose-only push cannot change the program. GitHub still runs the
+    # job when a push touches anything else as well, and
+    # workflow_dispatch forces one by hand.
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Two pushes in quick succession would otherwise race: both move the
+# latest tag and replace the same file. Newest commit wins instead.
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+env:
+  # stcmd runs docker with -it unless this is set, and a runner has no
+  # terminal.
+  STCMD_NO_TTY: 1
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # The push trigger already filters to main; this stops a manual
+    # dispatch from some other branch releasing it.
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v5
+        with:
+          # STDL is a submodule, and carries Xpad as one of its own.
+          submodules: recursive
+          # The build stamp in KEEN.TOS comes from `git describe`, which
+          # needs the tags.
+          fetch-depth: 0
+
+      - name: Check that the latest release is there
+        # This workflow only replaces its file: making the release, and
+        # writing its title and text, is the maintainer's.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest > /dev/null \
+            || { echo "No \"latest\" release: create it by hand first."; exit 1; }
+
+      - name: Install the Atari ST toolkit
+        # Puts stcmd in /usr/local/bin, which runs the m68k build in the
+        # toolkit's container. The installer comes through GitHub's API
+        # (gh), with the plain download as the fallback, to a file and
+        # then run, so an error page is never piped into bash.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download latest -R sidecartridge/atarist-toolkit-docker \
+              -p install_atarist_toolkit_docker.sh -D "$RUNNER_TEMP" \
+            || curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
+              -o "$RUNNER_TEMP/install_atarist_toolkit_docker.sh" \
+              https://github.com/sidecartridge/atarist-toolkit-docker/releases/latest/download/install_atarist_toolkit_docker.sh
+          bash "$RUNNER_TEMP/install_atarist_toolkit_docker.sh"
+
+      - name: Build
+        # The command the README documents: dist/KEEN.TOS, with
+        # Omnispeak's own files for Keen 4, 5 and 6 copied beside it.
+        run: stcmd make -C src -f Makefile.atarist
+
+      - name: Package
+        # What a player copies to a disk, in a KEEN folder: the program,
+        # its settings and Omnispeak's files. Keen's own data files
+        # (EGAGRAPH, GAMEMAPS, AUDIO) are id Software's and are never in
+        # the repository, so they cannot end up in the zip.
+        run: |
+          mkdir -p package/KEEN
+          cp dist/KEEN.TOS dist/*.CK4 dist/*.CK5 dist/*.CK6 data/atarist/OMNISPK.CFG package/KEEN/
+          (cd package && zip -qr ../KEEN.ZIP KEEN)
+          unzip -l KEEN.ZIP
+
+      - name: Move the latest tag onto this commit
+        # The latest release is attached to this tag, so its source links
+        # name the commit the file was built from. PATCH first because
+        # the tag already exists; POST covers a repository where it does
+        # not yet. Through the API rather than `git push`, which is
+        # refused when the commit touches .github/workflows and the token
+        # has no workflow scope.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \
+            -f sha="$GITHUB_SHA" -F force=true --silent \
+            || gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                 -f ref=refs/tags/latest -f sha="$GITHUB_SHA" --silent
+
+      - name: Replace the file on the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload latest KEEN.ZIP --clobber
+          echo "Published KEEN.ZIP for $(git describe --always) to the latest release."
