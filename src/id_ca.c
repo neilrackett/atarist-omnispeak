@@ -1290,9 +1290,6 @@ static void CAL_CacheGrChunkFromData(int chunk, uint8_t *compdata, int compresse
 			spriteTable[i].shifts = CK_Cross_SwapLE16(spriteTable[i].shifts);
 		}
 	}
-	// NOTE: Fonts are deliberately not byte-swapped here: VH_GetFontCharInfo
-	// reads the little-endian header a byte at a time, so swapping it in
-	// place would give every glyph a height of 0x0A00 on a big-endian host.
 	else if (chunk >= CK_CHUNKNUM(EXTERN_COMMANDER) && chunk <= CK_CHUNKNUM(EXTERN_KEEN))
 	{
 		introbmptype *intro = (introbmptype *)ca_graphChunks[chunk];
