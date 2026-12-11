@@ -1118,6 +1118,13 @@ void CK_DrawTerminator(void)
 	ck_termCreditStage = -1;
 	AnimateTerminator();
 
+	// Omnispeak: free the shifted COMMANDER bitmaps, which only
+	// AnimateTerminator reads. Left allocated, every pass of the intro
+	// kept another eight (168,000 bytes in Keen 4), and the attract loop
+	// ran a 4MB Atari out of memory after about 24 passes.
+	for (int i = 0; i < 8; i++)
+		MM_FreePtr(&shiftedCmdrBMPsegs[i]);
+
 	// Omnispeak
 	#ifdef VL_EGA
 	VL_DOS_SetPageGap(16, 16, RF_BUFFER_WIDTH_TILES * 16);
