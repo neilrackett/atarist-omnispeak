@@ -2,7 +2,7 @@
 
 <img src="./doc/hero.gif" alt="Commander Keen 4 scrolling smoothly on an Atari STE" width="640" height="400"/>
 
-Commander Keen 4-6 for the Atari ST, by [Neil Rackett](https://neilrackett.com/atarist) via [Omnispeak](https://github.com/sulix/omnispeak)
+Commander Keen 4-6 for the Atari ST, by [Neil Rackett](https://neilrackett.com/atarist)
 
 ## Introduction
 
