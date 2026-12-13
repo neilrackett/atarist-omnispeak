@@ -175,12 +175,34 @@ uint8_t rf_dirtyBlocks[RF_MAX_BUFFERS][RF_BUFFER_SIZE];
 // on the 0 -> non-zero transition, so there are no duplicates; a cell
 // later set back to 0 stays listed and is skipped by the value test,
 // which keeps marking clean cheap.
-static uint8_t rf_dirtyX[RF_MAX_BUFFERS][RF_BUFFER_SIZE];
-static uint8_t rf_dirtyY[RF_MAX_BUFFERS][RF_BUFFER_SIZE];
+//
+// The list holds offsets into rf_dirtyBlocks, not (x, y). A scroll by a
+// whole tile rotates the dirty-block pages (rf_dirtyBufferOffset) so
+// that each mark stays with its cell's content, which the backend moves
+// on every page. A mark made for the other page before such a scroll is
+// for another (x, y) after it; listed as (x, y), the walk looked up the
+// wrong cell, skipped it, and that page kept the old picture. An
+// animated tile then showed one frame on one page and the next on the
+// other, and flickered until its next step happened to land on both.
+static uint16_t rf_dirtyList[RF_MAX_BUFFERS][RF_BUFFER_SIZE];
 static uint16_t rf_dirtyCount[RF_MAX_BUFFERS];
+
+// The buffer cell at each index of an unrotated page: tables, as a
+// division by the width costs the 68000 more than the copy it finds.
+static uint8_t rf_cellX[RF_BUFFER_SIZE], rf_cellY[RF_BUFFER_SIZE];
 
 // An offset added to the dirty block buffer to account for scrolling.
 int rf_dirtyBufferOffset = 0;
+
+// The buffer cell a dirty-block offset belongs to under the current
+// rotation: the inverse of RFL_DirtyOffset.
+static inline int RFL_DirtyCell(int offset)
+{
+	int cell = offset - rf_dirtyBufferOffset;
+	if (cell < 0)
+		cell += RF_BUFFER_SIZE;
+	return cell;
+}
 
 // Index of tile (x, y) in a dirty-block page. rf_dirtyBufferOffset is
 // kept in [0, RF_BUFFER_SIZE) by RF_Reposition, so the rotation wraps
@@ -199,14 +221,10 @@ static inline int RFL_DirtyOffset(int x, int y)
 // non-zero has to be listed, or the passes that walk the list will not
 // see it. Both the direct writers below and RFL_MarkBlockDirty go
 // through this.
-static inline void RFL_PushDirty(int page, int x, int y)
+static inline void RFL_PushDirty(int page, int offset)
 {
 	if (rf_dirtyCount[page] < RF_BUFFER_SIZE)
-	{
-		rf_dirtyX[page][rf_dirtyCount[page]] = (uint8_t)x;
-		rf_dirtyY[page][rf_dirtyCount[page]] = (uint8_t)y;
-		rf_dirtyCount[page]++;
-	}
+		rf_dirtyList[page][rf_dirtyCount[page]++] = (uint16_t)offset;
 }
 
 void RFL_MarkBlockDirty(int x, int y, int val, int page)
@@ -222,14 +240,14 @@ void RFL_MarkBlockDirty(int x, int y, int val, int page)
 		for (int _page = 0; _page < pages; ++_page)
 		{
 			if (val && !rf_dirtyBlocks[_page][offset])
-				RFL_PushDirty(_page, x, y);
+				RFL_PushDirty(_page, offset);
 			rf_dirtyBlocks[_page][offset] = val;
 		}
 	}
 	else
 	{
 		if (val && !rf_dirtyBlocks[page][offset])
-			RFL_PushDirty(page, x, y);
+			RFL_PushDirty(page, offset);
 		rf_dirtyBlocks[page][offset] = val;
 	}
 }
@@ -665,6 +683,13 @@ void RF_SetDrawFunc(void (*func)(void))
 
 void RF_Startup()
 {
+	for (int y = 0; y < RF_BUFFER_HEIGHT_TILES; ++y)
+		for (int x = 0; x < RF_BUFFER_WIDTH_TILES; ++x)
+		{
+			rf_cellX[y * RF_BUFFER_WIDTH_TILES + x] = (uint8_t)x;
+			rf_cellY[y * RF_BUFFER_WIDTH_TILES + x] = (uint8_t)y;
+		}
+
 	// Create the tile backing buffer
 	// Declared as a frame buffer because the engine scrolls it: a backend
 	// may then lay it out so scrolling can move its origin rather than
@@ -852,11 +877,14 @@ void RFL_RenderForeTiles()
 
 	for (int i = 0; i < n; ++i)
 	{
-		int bufferX = rf_dirtyX[page][i], bufferY = rf_dirtyY[page][i];
-		int stx, sty, tile;
+		int offset = rf_dirtyList[page][i];
+		int cell, bufferX, bufferY, stx, sty, tile;
 
-		if (dirty[RFL_DirtyOffset(bufferX, bufferY)] != 3)
+		if (dirty[offset] != 3)
 			continue;
+		cell = RFL_DirtyCell(offset);
+		bufferX = rf_cellX[cell];
+		bufferY = rf_cellY[cell];
 		stx = bufferX + scrollXtile;
 		sty = bufferY + scrollYtile;
 		tile = CA_TileAtPos(stx, sty, 1);
@@ -1342,7 +1370,7 @@ void RFL_ProcessSpriteErasers()
 			for (int tx = tileX1; tx <= tileX2; ++tx)
 			{
 				if (!dirty[o])
-					RFL_PushDirty(activeBuffer, tx, ty);
+					RFL_PushDirty(activeBuffer, o);
 				dirty[o] = 2;
 				if (++o >= RF_BUFFER_SIZE)
 					o = 0;
@@ -1548,7 +1576,7 @@ void RFL_DrawSpriteList()
 					for (int x = tileX1; x <= tileX2; ++x)
 					{
 						if (!dirty[o])
-							RFL_PushDirty(activeBuffer, x, y);
+							RFL_PushDirty(activeBuffer, o);
 						dirty[o] = 3;
 						if (++o >= RF_BUFFER_SIZE)
 							o = 0;
@@ -1571,9 +1599,11 @@ void RFL_UpdateTiles()
 	int n = rf_dirtyCount[page];
 	for (int i = 0; i < n; ++i)
 	{
-		int x = rf_dirtyX[page][i], y = rf_dirtyY[page][i];
-		if (dirty[RFL_DirtyOffset(x, y)] == 1)
+		int offset = rf_dirtyList[page][i];
+		if (dirty[offset] == 1)
 		{
+			int cell = RFL_DirtyCell(offset);
+			int x = rf_cellX[cell], y = rf_cellY[cell];
 #ifdef CK_STDL_PROFILE
 			rf_nTiles++;
 #endif
