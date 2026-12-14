@@ -34,6 +34,13 @@ SPDX-License-Identifier: GPL-2.0-or-later
 // three-voice square-wave cover of the score, not the OPL sound. STDL
 // owns the chip, so its terminate-vector cleanup silences it on any
 // exit.
+//
+// With MD/SideBlaster, a Multi-device cartridge with an OPL3, STDL
+// sends the writes to that instead and the music is the AdLib's own,
+// through the sound DMA. That chip plays each write at the time it was
+// made, so every service tick first tells it a tick has passed
+// (STDL_OplDelay): the burst run at a VBL is then heard spread out as
+// the PIT spread it on a PC. The cover ignores the delays.
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -68,6 +75,7 @@ static volatile bool sd_stdl_locked;
 static volatile uint32_t sd_stdl_lastHz;
 static volatile uint32_t sd_stdl_acc; // tick fraction, in 1/200ths
 static volatile uint32_t sd_stdl_rate = 140;
+static volatile uint32_t sd_stdl_tickUs = 1000000 / 140;
 
 static void SD_STDL_VBL(void)
 {
@@ -90,6 +98,7 @@ static void SD_STDL_VBL(void)
 		sd_stdl_serviceCalls++;
 #endif
 		sd_stdl_acc -= 200;
+		STDL_OplDelay(sd_stdl_tickUs);
 		SDL_t0Service();
 		burst++;
 	}
@@ -106,6 +115,10 @@ static void SD_STDL_SetTimer0(int16_t int_8_divisor)
 	if (div == 0)
 		div = 65536;   // the PIT's encoding of a full-range divisor
 	sd_stdl_rate = (uint32_t)(PC_PIT_RATE / div);
+	// a tick's length for STDL_OplDelay, worked out here rather than in
+	// the interrupt: div PIT periods of 1000000/PC_PIT_RATE us, that
+	// being 54925/65536 (to 0.001%), which keeps it in 32 bits
+	sd_stdl_tickUs = ((uint32_t)div * 54925u) >> 16;
 }
 
 static void SD_STDL_PCSpkOn(bool on, int freq)
