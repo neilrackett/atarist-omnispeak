@@ -161,6 +161,7 @@ ca_audinfo ca_audInfoE;
 
 uint8_t ca_levelnum = 0, ca_levelbit = 0;
 int16_t ca_mapOn = 0;
+uint16_t ca_mapWidth, ca_mapHeight;
 uint8_t ca_graphChunkNeeded[CA_MAX_GRAPH_CHUNKS] = {0};
 
 ca_gfxinfo ca_gfxInfoE;
@@ -1740,6 +1741,8 @@ void CA_CacheMap(int mapIndex)
 		MM_FreePtr((void **)(&compBuffer));
 		MM_FreePtr((void **)(&rlewBuffer));
 	}
+	ca_mapWidth = CA_MapHeaders[mapIndex]->width;
+	ca_mapHeight = CA_MapHeaders[mapIndex]->height;
 }
 
 // Cache a map from an Abiathar .aslev file.
@@ -1807,6 +1810,8 @@ void CA_CacheMapFromASLEV(int mapIndex, const char *fname)
 		memcpy(CA_mapPlanes[plane], (uint8_t*)decompData + planeOffset, planeSize);
 	}
 	MM_FreePtr((mm_ptr_t*)&decompData);
+	ca_mapWidth = CA_MapHeaders[ca_mapOn]->width;
+	ca_mapHeight = CA_MapHeaders[ca_mapOn]->height;
 }
 
 
@@ -1974,14 +1979,14 @@ uint16_t *CA_TilePtrAtPos(int16_t x, int16_t y, int16_t plane)
 	return &CA_mapPlanes[plane][(uint32_t)((uint16_t)y * (uint16_t)CA_MapHeaders[ca_mapOn]->width) + x];
 }
 
-uint16_t CA_TileAtPos(int16_t x, int16_t y, int16_t plane)
+// CA_TileAtPos itself is inline (id_ca.h): it is called a quarter of a
+// million times a demo loop, and a call that has to save registers for
+// this rare path cost several times the lookup.
+uint16_t CA_TileOutsideMap(int16_t x, int16_t y)
 {
 	// HACK - Somewhat reproducing a glitch occuring in Keen 4: Level 10,
 	// when an object goes through the top of the map
 	// (not reproduced in the exact same manner)
-	CA_MapHeader *mapheader = CA_MapHeaders[ca_mapOn];
-	if ((x >= 0) && (x < mapheader->width) && (y >= 0) && (y < mapheader->height))
-		return CA_mapPlanes[plane][(uint32_t)((uint16_t)y * (uint16_t)mapheader->width) + x];
 	return (y * x * y * x) % (ca_gfxInfoE.numTiles16 * 2 + ca_gfxInfoE.numTiles16m * 6);
 }
 

@@ -221,6 +221,10 @@ void VH_DrawPropChar(int x, int y, int chunk, unsigned char c, int colour)
 
 void VH_MeasurePropString(const char *string, uint16_t *width, uint16_t *height, int16_t chunk)
 {
+	// The font's height even for an empty string, as Keen's own measure
+	// gives: the story text's blank lines are empty strings, and its
+	// height came from whatever was on the caller's stack.
+	*height = VH_GetFontCharInfo(chunk, 0).height;
 	for (*width = 0; *string; string++)
 	{
 		VH_FontChar chInfo = VH_GetFontCharInfo(chunk, (uint8_t)*string);

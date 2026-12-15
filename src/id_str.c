@@ -48,8 +48,14 @@ static unsigned int STR_HashString(const char *str)
 }
 
 // Allocate a table 'tabl' of size 'size'
+// Changes whenever any table is created or gains an entry: the cached
+// CK_INT/CK_ACTION lookups in ck_act.h compare against it. Starts at 1 so
+// that a zeroed cache is never mistaken for a current one.
+uint32_t str_generation = 1;
+
 void STR_AllocTable(STR_Table **tabl, size_t size)
 {
+	str_generation++;
 	// Round up to a power of two so every lookup can mask instead of
 	// dividing: a modulo is a library call on a 68000 and this is the
 	// hot loop of start-up parsing. Enforced once here rather than
@@ -140,6 +146,7 @@ bool STR_AddEntry(STR_Table *tabl, const char *str, void *value)
 #endif
 		tabl->arr[i].str = str;
 		tabl->arr[i].ptr = value;
+		str_generation++;
 #ifdef CK_DEBUG
 		tabl->numElements++;
 		if (tabl->numElements == tabl->size)

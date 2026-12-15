@@ -146,6 +146,26 @@ static void VL_STDL_WaitFlip(void)
 	vl_stdl_flipPending = false;
 }
 
+#ifdef CK_STDL_PROFILE
+// A hash of every page of a surface, for the profile log: demos are
+// deterministic in frames, so two builds that draw the same pixels log
+// the same hashes, and a drawing change that should not change them
+// can be checked against the build before it.
+uint32_t VL_STDL_HashPages(void *surface)
+{
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
+	uint32_t h = 5381;
+	for (int p = 0; p < surf->pages; ++p)
+	{
+		const uint32_t *l = (const uint32_t *)surf->page[p]->pixels;
+		uint32_t n = ((uint32_t)surf->stride * (uint32_t)surf->h) >> 2;
+		while (n--)
+			h = (h << 5) + h + *l++;
+	}
+	return h;
+}
+#endif
+
 // Called before writing to a surface.
 static inline void VL_STDL_Writable(VL_STDL_Surface *surf)
 {
@@ -668,6 +688,57 @@ static void VL_STDL_SurfaceRect_PM(void *dst_surface, int x, int y, int w, int h
 // Surface copies
 // ===================================================================
 
+// id_vl_stdl_s.S: rows of up to VL_STDL_COPY_MAX longs.
+#define VL_STDL_COPY_MAX 48
+extern void vl_stdl_copy_rows(uint8_t *dst, long dstStride, const uint8_t *src, long srcStride,
+	long longs, long rows);
+// id_vl_stdl_s.S: rows of whole masked groups onto whole groups.
+extern void vl_stdl_masked_rows(uint8_t *dst, long dstStride, const uint16_t *src, long srcStride,
+	long groups, long rows);
+
+#if defined(CK_STDL_PROFILE) && CK_STDL_PROFILE == 2
+// The assembler's C twins: a profiling build with CK_STDL_PROFILE=2 draws
+// through these, and its page hashes (id_rf.c) must match the
+// assembler's build frame for frame.
+static void vl_stdl_copy_rows_c(uint8_t *dst, long dstStride, const uint8_t *src, long srcStride,
+	long longs, long rows)
+{
+	while (rows--)
+	{
+		const uint32_t *sl = (const uint32_t *)src;
+		uint32_t *dl = (uint32_t *)dst;
+		for (long i = 0; i < longs; ++i)
+			*dl++ = *sl++;
+		src += srcStride;
+		dst += dstStride;
+	}
+}
+
+static void vl_stdl_masked_rows_c(uint8_t *dst, long dstStride, const uint16_t *src, long srcStride,
+	long groups, long rows)
+{
+	while (rows--)
+	{
+		uint16_t *d = (uint16_t *)dst;
+		const uint16_t *sp = src;
+		for (long j = 0; j < groups; ++j, d += 4, sp += 5)
+		{
+			uint16_t m = sp[0];
+			if (m == 0xFFFF)
+				continue;
+			d[0] = (uint16_t)((d[0] & m) | sp[1]);
+			d[1] = (uint16_t)((d[1] & m) | sp[2]);
+			d[2] = (uint16_t)((d[2] & m) | sp[3]);
+			d[3] = (uint16_t)((d[3] & m) | sp[4]);
+		}
+		src = (const uint16_t *)((const uint8_t *)src + srcStride);
+		dst += dstStride;
+	}
+}
+#define vl_stdl_copy_rows vl_stdl_copy_rows_c
+#define vl_stdl_masked_rows vl_stdl_masked_rows_c
+#endif
+
 static void VL_STDL_SurfaceToSurface(void *src_surface, void *dst_surface, int x, int y, int sx, int sy, int sw, int sh)
 {
 	VL_STDL_COUNTBLIT();
@@ -706,6 +777,11 @@ static void VL_STDL_SurfaceToSurface(void *src_surface, void *dst_surface, int x
 		int rowBytes = (sw >> 4) * 8;
 		const uint8_t *sp = ss->pixels + (uint32_t)((uint16_t)sy * (uint16_t)ss->stride) + (sx >> 4) * 8;
 		uint8_t *dp = ds->pixels + (uint32_t)((uint16_t)y * (uint16_t)ds->stride) + (x >> 4) * 8;
+		if (rowBytes <= VL_STDL_COPY_MAX * 4)
+		{
+			vl_stdl_copy_rows(dp, ds->stride, sp, ss->stride, rowBytes >> 2, sh);
+			return;
+		}
 		for (int row = 0; row < sh; ++row)
 		{
 			const uint32_t *sl = (const uint32_t *)sp;
@@ -927,28 +1003,7 @@ static void VL_STDL_BlitMasked(VL_STDL_Surface *surf, const uint16_t *src, int x
 		&& y >= 0 && y + 16 <= surf->h && gx >= 0 && gx < surf->groups)
 	{
 		uint8_t *drow = s->pixels + (uint32_t)((uint16_t)y * (uint16_t)surf->stride) + gx * 8;
-		int stride = surf->stride;
-		for (int row = 0; row < 16; ++row, src += 5, drow += stride)
-		{
-			uint16_t m = src[0];
-			uint16_t *d = (uint16_t *)drow;
-			if (m == 0xFFFF)
-				continue;
-			if (m == 0)
-			{
-				d[0] = src[1];
-				d[1] = src[2];
-				d[2] = src[3];
-				d[3] = src[4];
-			}
-			else
-			{
-				d[0] = (uint16_t)((d[0] & m) | src[1]);
-				d[1] = (uint16_t)((d[1] & m) | src[2]);
-				d[2] = (uint16_t)((d[2] & m) | src[3]);
-				d[3] = (uint16_t)((d[3] & m) | src[4]);
-			}
-		}
+		vl_stdl_masked_rows(drow, surf->stride, src, 10, 1, 16);
 		return;
 	}
 
@@ -974,34 +1029,14 @@ static void VL_STDL_BlitMasked(VL_STDL_Surface *surf, const uint16_t *src, int x
 		return;
 
 	uint8_t *drow = s->pixels + (uint32_t)((uint16_t)y * (uint16_t)surf->stride);
+	if (!phase8)
+	{
+		vl_stdl_masked_rows(drow + j0 * 8, surf->stride, src + (j0 - gx) * 5, rowWords * 2, j1 - j0, h - row0);
+		return;
+	}
 	for (int _y = row0; _y < h; ++_y, drow += surf->stride, src += rowWords)
 	{
 		uint16_t *d = (uint16_t *)drow + j0 * 4;
-		if (!phase8)
-		{
-			const uint16_t *sp = src + (j0 - gx) * 5;
-			for (int j = j0; j < j1; ++j, d += 4, sp += 5)
-			{
-				uint16_t m = sp[0];
-				if (m == 0xFFFF)
-					continue;
-				if (m == 0)
-				{
-					d[0] = sp[1];
-					d[1] = sp[2];
-					d[2] = sp[3];
-					d[3] = sp[4];
-				}
-				else
-				{
-					d[0] = (uint16_t)((d[0] & m) | sp[1]);
-					d[1] = (uint16_t)((d[1] & m) | sp[2]);
-					d[2] = (uint16_t)((d[2] & m) | sp[3]);
-					d[3] = (uint16_t)((d[3] & m) | sp[4]);
-				}
-			}
-		}
-		else
 		{
 			// Half-group phase: each destination group merges the tail of
 			// one source group with the head of the next. Only the first
@@ -1379,6 +1414,314 @@ static void VL_STDL_BitInvBlitToSurface(void *src, void *dst_surface, int x, int
 }
 
 // ===================================================================
+// The Terminator intro and the fizzle fade (contracts in id_vl_stdl.h)
+// ===================================================================
+
+// id_vl_stdl_s.S: row pairs of one plane, as runs of words.
+typedef struct
+{
+	const void *entry;
+	long offset;
+} VL_STDL_Seg;
+#define VL_STDL_RUN 22
+extern const void *vl_stdl_plane_zero[VL_STDL_RUN + 1];
+extern const void *vl_stdl_plane_words[VL_STDL_RUN + 1];
+extern const void *vl_stdl_plane_bytes[VL_STDL_RUN + 1];
+extern void vl_stdl_plane_lo(void);
+extern void vl_stdl_plane_hi(void);
+extern void vl_stdl_plane_rows(uint8_t *dst, long stride, const uint8_t *src, long srcStride,
+	long pairs, const VL_STDL_Seg *segs, long nsegs);
+
+// Adds the segments for n words from word j on, from one of the run
+// tables (split into runs of at most VL_STDL_RUN).
+static int VL_STDL_AddRun(VL_STDL_Seg *seg, int ns, const void **table, int j, int n)
+{
+	while (n > 0)
+	{
+		int k = n < VL_STDL_RUN ? n : VL_STDL_RUN;
+		seg[ns].entry = table[k];
+		seg[ns].offset = 8L * (j + k - VL_STDL_RUN);
+		ns++;
+		j += k;
+		n -= k;
+	}
+	return ns;
+}
+
+void VL_STDL_TermCommander(int xb, int lb, const uint8_t *src, int nb, int rb, int srcStride)
+{
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)vl_emuegavgaadapter.screen;
+	STDL_Surface *s = VL_STDL_Target(surf);
+	VL_STDL_Writable(surf);
+
+	// Clip the row to the surface (the intro never needs it).
+	int cols = surf->groups * 2;
+	if (xb < 0 || xb >= cols || lb < 0 || nb < 0 || rb < 0)
+		return;
+	if (xb + lb > cols)
+		lb = cols - xb;
+	if (xb + lb + nb > cols)
+		nb = cols - xb - lb;
+	if (xb + lb + nb + rb > cols)
+		rb = cols - xb - lb - nb;
+
+	// Words from the one holding column xb. A row runs a byte further
+	// either side when it starts or ends mid-word; those columns are
+	// off the screen (the row is 336 pixels, the screen 320 starting
+	// within its first byte), so they are written as zeros.
+	int c0 = xb & ~1;
+	int s0 = xb + lb, s1 = s0 + nb;  // source columns
+	int cEnd = (s1 + rb + 1) & ~1;
+	if (cEnd > cols)
+		cEnd = cols & ~1;
+	VL_STDL_Seg seg[16];
+	int ns = 0, j = 0, consumed = 0;
+
+	ns = VL_STDL_AddRun(seg, ns, vl_stdl_plane_zero, j, (s0 - c0) >> 1);
+	j = (s0 - c0) >> 1;
+	if (nb > 0)
+	{
+		int cc = s0;
+		if (cc & 1)
+		{
+			seg[ns].entry = (const void *)vl_stdl_plane_lo;
+			seg[ns].offset = 8L * j++;
+			ns++;
+			cc++;
+			consumed = 1;
+		}
+		int m = (s1 - cc) >> 1;
+		bool aligned = !(((uintptr_t)src + consumed) & 1) && !(srcStride & 1);
+		ns = VL_STDL_AddRun(seg, ns, aligned ? vl_stdl_plane_words : vl_stdl_plane_bytes, j, m);
+		j += m;
+		cc += 2 * m;
+		if (cc < s1)
+		{
+			seg[ns].entry = (const void *)vl_stdl_plane_hi;
+			seg[ns].offset = 8L * j++;
+			ns++;
+		}
+	}
+	int words = (cEnd - c0) >> 1;
+	if (words > j)
+		ns = VL_STDL_AddRun(seg, ns, vl_stdl_plane_zero, j, words - j);
+
+	int rows = surf->h < 200 ? surf->h : 200;
+	vl_stdl_plane_rows(s->pixels + (c0 >> 1) * 8 + 2, surf->stride, src, srcStride, rows >> 1, seg, ns);
+}
+
+static struct
+{
+	void *surf;
+	// The picture as padded word rows (see VL_STDL_TermCredit).
+	const uint8_t *src;
+	int bw, h;
+	uint16_t *words;
+	// Per page: the rows [y0, y1) and groups [g0, g1) last drawn.
+	int y0[2], y1[2], g0[2], g1[2];
+} vl_stdl_credit;
+
+// Zeroes planes 2 and 3 over groups [g0, g1) of rows [y0, y1).
+static void VL_STDL_ClearPlanes23(VL_STDL_Surface *surf, STDL_Surface *s, int y0, int y1, int g0, int g1)
+{
+	if (g0 < 0)
+		g0 = 0;
+	if (g1 > surf->groups)
+		g1 = surf->groups;
+	if (y0 < 0)
+		y0 = 0;
+	if (y1 > surf->h)
+		y1 = surf->h;
+	for (int y = y0; y < y1; ++y)
+	{
+		uint32_t *d = (uint32_t *)(s->pixels + (uint32_t)((uint16_t)y * (uint16_t)surf->stride) + g0 * 8 + 4);
+		for (int g = g0; g < g1; ++g, d += 2)
+			*d = 0;
+	}
+}
+
+void VL_STDL_TermCredit(const uint8_t *a, const uint8_t *b, int bw, int h, int x, int y)
+{
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)vl_emuegavgaadapter.screen;
+	STDL_Surface *s = VL_STDL_Target(surf);
+	int page = surf->pages > 1 ? surf->activePage : 0;
+	VL_STDL_Writable(surf);
+
+	if (vl_stdl_credit.surf != surf)
+	{
+		// A new screen surface starts cleared: nothing to erase.
+		free(vl_stdl_credit.words);
+		memset(&vl_stdl_credit, 0, sizeof(vl_stdl_credit));
+		vl_stdl_credit.surf = surf;
+	}
+
+	int nw = (bw + 1) >> 1; // source words a row
+	int sh = x & 15;
+	int g0 = x >> 4, g1 = g0 + nw + 1;
+	int y0 = y, y1 = y + h;
+	int rows = surf->h < 200 ? surf->h : 200;
+	if (y0 < 0)
+		y0 = 0;
+	if (y1 > rows)
+		y1 = rows;
+	if (y1 < y0)
+		y1 = y0;
+
+	// Erase what the page showed and this frame does not overwrite.
+	{
+		int oy0 = vl_stdl_credit.y0[page], oy1 = vl_stdl_credit.y1[page];
+		int og0 = vl_stdl_credit.g0[page], og1 = vl_stdl_credit.g1[page];
+		if (oy1 > oy0)
+		{
+			// Old rows above and below the new ones, whole width.
+			VL_STDL_ClearPlanes23(surf, s, oy0, oy1 < y0 ? oy1 : y0, og0, og1);
+			VL_STDL_ClearPlanes23(surf, s, oy0 > y1 ? oy0 : y1, oy1, og0, og1);
+			// Shared rows: the old groups either side of the new ones.
+			int sy0 = oy0 > y0 ? oy0 : y0, sy1 = oy1 < y1 ? oy1 : y1;
+			if (sy1 > sy0)
+			{
+				VL_STDL_ClearPlanes23(surf, s, sy0, sy1, og0, og1 < g0 ? og1 : g0);
+				VL_STDL_ClearPlanes23(surf, s, sy0, sy1, og0 > g1 ? og0 : g1, og1);
+			}
+		}
+		vl_stdl_credit.y0[page] = y0;
+		vl_stdl_credit.y1[page] = y1;
+		vl_stdl_credit.g0[page] = g0;
+		vl_stdl_credit.g1[page] = g1;
+	}
+
+	// The picture as rows of words with a zero word either side, so
+	// that the long at word j is (word j - 1, word j) and a group is one
+	// read and one shift a plane. Rebuilt when the credit changes.
+	int pitch = nw + 2;
+	if (vl_stdl_credit.src != a || vl_stdl_credit.bw != bw || vl_stdl_credit.h != h)
+	{
+		free(vl_stdl_credit.words);
+		vl_stdl_credit.words = (uint16_t *)calloc((size_t)pitch * h * 2, sizeof(uint16_t));
+		vl_stdl_credit.src = a;
+		vl_stdl_credit.bw = bw;
+		vl_stdl_credit.h = h;
+		if (!vl_stdl_credit.words)
+			return;
+		for (int r = 0; r < h; ++r)
+		{
+			uint16_t *wa = vl_stdl_credit.words + (size_t)r * pitch * 2;
+			uint16_t *wb = wa + pitch;
+			for (int k = 0; k < bw; ++k)
+			{
+				int sh8 = (k & 1) ? 0 : 8;
+				wa[1 + (k >> 1)] |= (uint16_t)(a[r * bw + k] << sh8);
+				wb[1 + (k >> 1)] |= (uint16_t)(b[r * bw + k] << sh8);
+			}
+		}
+	}
+	if (!vl_stdl_credit.words)
+		return;
+
+	// Groups of the new picture that are on the surface.
+	int j0 = g0 < 0 ? -g0 : 0;
+	int j1 = nw + 1;
+	if (g0 + j1 > surf->groups)
+		j1 = surf->groups - g0;
+	for (int yy = y0; yy < y1; ++yy)
+	{
+		const uint16_t *pa = vl_stdl_credit.words + (size_t)(yy - y) * pitch * 2 + j0;
+		const uint16_t *pb = pa + pitch;
+		uint16_t *d = (uint16_t *)(s->pixels + (uint32_t)((uint16_t)yy * (uint16_t)surf->stride) + (g0 + j0) * 8 + 4);
+		for (int j = j0; j < j1; ++j, d += 4)
+		{
+			d[0] = (uint16_t)(*(const uint32_t *)pa++ >> sh);
+			d[1] = (uint16_t)(*(const uint32_t *)pb++ >> sh);
+		}
+	}
+}
+
+void VL_STDL_FizzleStep(void *src_surface, int y0, int y1, const uint16_t *xs)
+{
+	// Two pixels a row, from the rows' first: a call a pixel, with its
+	// clip and two multiplies, cost 1,400 cycles each and made the fade
+	// 14 seconds. The source is read once for both pages, as longs under
+	// the pixel's bit in both words.
+	static const uint32_t bits[16] = {
+		0x80008000, 0x40004000, 0x20002000, 0x10001000,
+		0x08000800, 0x04000400, 0x02000200, 0x01000100,
+		0x00800080, 0x00400040, 0x00200020, 0x00100010,
+		0x00080008, 0x00040004, 0x00020002, 0x00010001,
+	};
+	VL_STDL_Surface *src = (VL_STDL_Surface *)src_surface;
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)vl_emuegavgaadapter.screen;
+	int w = src->w < surf->w ? src->w : surf->w;
+	int h = src->h < surf->h ? src->h : surf->h;
+	if (y0 < 0 || y1 >= h || y0 > y1)
+		return;
+	VL_STDL_Writable(surf);
+	int sstride = src->stride, dstride = surf->stride;
+	const uint8_t *sr = VL_STDL_Target(src)->pixels + (uint32_t)((uint16_t)y0 * (uint16_t)sstride);
+	uint32_t off0 = (uint32_t)((uint16_t)y0 * (uint16_t)dstride);
+	uint8_t *d0 = surf->page[0]->pixels + off0;
+	uint8_t *d1 = surf->pages > 1 ? surf->page[1]->pixels + off0 : NULL;
+	for (int y = y0; y <= y1; ++y, sr += sstride, d0 += dstride)
+	{
+		for (int k = 0; k < 2; ++k)
+		{
+			unsigned x = *xs++;
+			if (x >= (unsigned)w)
+				continue;
+			unsigned off = (x >> 4) << 3;
+			uint32_t bb = bits[x & 15], nb = ~bb;
+			const uint32_t *sl = (const uint32_t *)(sr + off);
+			uint32_t s0 = sl[0] & bb, s1 = sl[1] & bb;
+			uint32_t *p = (uint32_t *)(d0 + off);
+			p[0] = (p[0] & nb) | s0;
+			p[1] = (p[1] & nb) | s1;
+			if (d1)
+			{
+				p = (uint32_t *)(d1 + off);
+				p[0] = (p[0] & nb) | s0;
+				p[1] = (p[1] & nb) | s1;
+			}
+		}
+		if (d1)
+			d1 += dstride;
+	}
+}
+
+void VL_STDL_FizzleShow(bool always)
+{
+	// With two pages, VL_STDL_FizzlePixel has put each pixel on the one
+	// shown already; a present a step would only add a wait for its flip
+	// to the next step's first pixel, two VBLs a step. A copied screen
+	// shows nothing until it is presented, so at most once a VBL.
+	static uint32_t last;
+	uint32_t now = *(volatile uint32_t *)0x466;
+	if (always || (vl_stdl_copyPresent && now != last))
+	{
+		last = now;
+		VL_Present();
+	}
+}
+
+void VL_STDL_PaceVBLs(int n)
+{
+	// _frclock: TOS's VBL count (we run in supervisor mode).
+	static uint32_t last;
+	volatile uint32_t *frclock = (volatile uint32_t *)0x466;
+	uint32_t now = *frclock;
+	// After a stall (a load, a menu), start again from here rather than
+	// presenting the next few frames as fast as possible to catch up.
+	if (now - last > (uint32_t)n * 4)
+		last = now - n;
+	while ((now = *frclock) - last < (uint32_t)n)
+		STDL_WaitVBL();
+	last = now;
+}
+
+bool VL_STDL_SmoothScroll(void)
+{
+	return !vl_stdl_copyPresent || vl_stdl_copyStep == 1;
+}
+
+// ===================================================================
 // Scrolling and presenting
 // ===================================================================
 
@@ -1462,9 +1805,21 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 
 #ifdef CK_STDL_PROFILE
 	{
-		static uint32_t presents, lastMs, lastBlits;
+		static uint32_t presents, lastMs, lastBlits, lastVbl;
+		static uint16_t vblHist[6];
+		{
+			// How many VBLs apart the presents come: the cadence a player
+			// sees, which an average frame rate hides.
+			uint32_t vbl = *(volatile uint32_t *)0x466;
+			uint32_t dv = vbl - lastVbl;
+			vblHist[dv < 5 ? dv : 5]++;
+			lastVbl = vbl;
+		}
 		if ((++presents & 63) == 0)
 		{
+			CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "CADENCE(64): 0:%u 1:%u 2:%u 3:%u 4:%u 5+:%u\n",
+				vblHist[0], vblHist[1], vblHist[2], vblHist[3], vblHist[4], vblHist[5]);
+			memset(vblHist, 0, sizeof(vblHist));
 			uint32_t now = STDL_GetTicks();
 			uint32_t ms = now - lastMs;
 			static uint32_t lastTics;

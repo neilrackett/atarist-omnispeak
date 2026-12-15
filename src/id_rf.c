@@ -28,6 +28,10 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "id_cfg.h"
 #include "ck_cross.h"
 #include "ck_ep.h"
+#ifdef VL_STDL
+#include "id_vl_stdl.h"
+#include "id_vl_private.h"
+#endif
 #include "ck_play.h"
 
 #include <stdbool.h>
@@ -1664,6 +1668,7 @@ void RF_Refresh()
 			(unsigned long)sd_stdl_serviceMs, (unsigned long)(sd_stdl_serviceCalls / 64),
 			(unsigned long)(rf_nTiles / 64),
 			(unsigned long)(vl_stdl_fast / 64), (unsigned long)(vl_stdl_slow / 64));
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "PAGEHASH(64): %08lx\n", (unsigned long)VL_STDL_HashPages(vl_emuegavgaadapter.screen));
 		// One-shot: what a name lookup costs, so the per-frame count above
 		// can be turned into milliseconds.
 		if (!rf_varsCalibrated)

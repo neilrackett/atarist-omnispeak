@@ -165,6 +165,60 @@ void *CK_VAR_GetByName(const char *name, void *def)
 	return STR_LookupEntryWithDefault(ck_varTable, name, def);
 }
 
+#if defined(__GNUC__) && !defined(CK_VARS_LINKED) && !defined(CK_VARS_UNCACHED)
+// The slow halves of the cached lookups in ck_act.h, run once per call
+// site (and again only if a table changes).
+intptr_t CK_VAR_CachedInt(CK_VAR_Cache *c, const char *name, intptr_t def)
+{
+	// Known to be unset: the site's own default, which may depend on
+	// run-time state, so it is never cached.
+	if (c->gen == (str_generation | 0x80000000UL))
+		return def;
+#ifdef CK_VAR_TYPECHECK
+	CK_VAR_Variable *var = (CK_VAR_Variable *)CK_VAR_GetByName(name, NULL);
+	if (var && var->type != VAR_Int)
+		Quit("CK_VAR_GetInt: Tried to access a non-integer variable!");
+	void *value = var ? var->value : NULL;
+#else
+	size_t i = STR_GetEntryIndex(ck_varTable, name);
+	bool var = (i != ID_STR_INVALID_INDEX && ck_varTable->arr[i].str);
+	void *value = var ? ck_varTable->arr[i].ptr : NULL;
+#endif
+	if (!var)
+	{
+#ifdef CK_VAR_WARNONNOTSET
+		CK_Cross_LogMessage(CK_LOG_MSG_WARNING, "Integer variable \"%s\" not set, using the default\n", name);
+#endif
+		c->gen = str_generation | 0x80000000UL;
+		return def;
+	}
+	c->val = (intptr_t)value;
+	c->gen = str_generation;
+	return c->val;
+}
+
+intptr_t CK_VAR_CachedAction(CK_VAR_Cache *c, const char *name)
+{
+	c->val = (intptr_t)CK_GetActionByName(name);
+	c->gen = str_generation;
+	return c->val;
+}
+
+intptr_t CK_VAR_CachedFunction(CK_VAR_Cache *c, const char *name)
+{
+	c->val = (intptr_t)CK_ACT_GetFunction(name);
+	c->gen = str_generation;
+	return c->val;
+}
+
+intptr_t CK_VAR_CachedIntArray(CK_VAR_Cache *c, const char *name)
+{
+	c->val = (intptr_t)CK_VAR_GetIntArray(name);
+	c->gen = str_generation;
+	return c->val;
+}
+#endif
+
 const char *CK_VAR_GetString(const char *name, const char *def)
 {
 #ifdef CK_VAR_TYPECHECK

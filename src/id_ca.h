@@ -119,7 +119,15 @@ extern void (*ca_finishCacheBox)(void);
 void CA_CacheMap(int mapIndex);
 void CA_CacheMapFromASLEV(int mapIndex, const char *fname);
 uint16_t *CA_TilePtrAtPos(int16_t x, int16_t y, int16_t plane);
-uint16_t CA_TileAtPos(int16_t x, int16_t y, int16_t plane);
+// The size of the map in CA_mapPlanes (set by CA_CacheMap).
+extern uint16_t ca_mapWidth, ca_mapHeight;
+uint16_t CA_TileOutsideMap(int16_t x, int16_t y);
+static inline uint16_t CA_TileAtPos(int16_t x, int16_t y, int16_t plane)
+{
+	if ((uint16_t)x < ca_mapWidth && (uint16_t)y < ca_mapHeight)
+		return CA_mapPlanes[plane][(uint32_t)((uint16_t)y * ca_mapWidth) + (uint16_t)x];
+	return CA_TileOutsideMap(x, y);
+}
 void CA_SetTileAtPos(int16_t x, int16_t y, int16_t plane, uint16_t value);
 uint16_t CA_GetMapHeight();
 uint16_t CA_GetMapWidth();
