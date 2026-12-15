@@ -22,22 +22,40 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 #include <stdint.h>
 
-int8_t TI_BackAnimTile(uint16_t tile);
+#include "id_ca.h"
 
-uint8_t TI_BackAnimTime(uint16_t tile);
+// Tileinfo lookups. These run for every tile a scroll brings on screen,
+// every foreground tile a sprite crosses and every clip test, hundreds
+// of times a frame; out of line, the call cost the 68000 more than the
+// lookup. Out-of-range tiles read as 0, and warn, as they always have.
 
-uint8_t TI_ForeTop(uint16_t tile);
+extern uint8_t *ti_tileInfo;
 
-uint8_t TI_ForeLeft(uint16_t tile);
+// Logs an out-of-bounds access (where CK_WARN_ON_TILEINFO_OOB is set).
+void TI_WarnOutOfBounds(const char *function, uint16_t tile);
 
-uint8_t TI_ForeBottom(uint16_t tile);
+#define TI_LOOKUP(type, name, limit, base) \
+	static inline type name(uint16_t tile) \
+	{ \
+		const int index = tile + (base); \
+		if (tile > (limit)) \
+		{ \
+			TI_WarnOutOfBounds(#name, tile); \
+			return 0; \
+		} \
+		return (type)ti_tileInfo[index]; \
+	}
 
-uint8_t TI_ForeRight(uint16_t tile);
+TI_LOOKUP(uint8_t, TI_BackAnimTime, ca_gfxInfoE.numTiles16, 0)
+TI_LOOKUP(int8_t, TI_BackAnimTile, ca_gfxInfoE.numTiles16, ca_gfxInfoE.numTiles16)
+TI_LOOKUP(uint8_t, TI_ForeTop, ca_gfxInfoE.numTiles16m, ca_gfxInfoE.numTiles16 * 2)
+TI_LOOKUP(uint8_t, TI_ForeRight, ca_gfxInfoE.numTiles16m, ca_gfxInfoE.numTiles16 * 2 + ca_gfxInfoE.numTiles16m)
+TI_LOOKUP(uint8_t, TI_ForeBottom, ca_gfxInfoE.numTiles16m, ca_gfxInfoE.numTiles16 * 2 + ca_gfxInfoE.numTiles16m * 2)
+TI_LOOKUP(uint8_t, TI_ForeLeft, ca_gfxInfoE.numTiles16m, ca_gfxInfoE.numTiles16 * 2 + ca_gfxInfoE.numTiles16m * 3)
+TI_LOOKUP(int8_t, TI_ForeAnimTile, ca_gfxInfoE.numTiles16m, ca_gfxInfoE.numTiles16 * 2 + ca_gfxInfoE.numTiles16m * 4)
+TI_LOOKUP(uint8_t, TI_ForeMisc, ca_gfxInfoE.numTiles16m, ca_gfxInfoE.numTiles16 * 2 + ca_gfxInfoE.numTiles16m * 5)
+TI_LOOKUP(uint8_t, TI_ForeAnimTime, ca_gfxInfoE.numTiles16m, ca_gfxInfoE.numTiles16 * 2 + ca_gfxInfoE.numTiles16m * 6)
 
-uint8_t TI_ForeMisc(uint16_t tile);
-
-int8_t TI_ForeAnimTile(uint16_t tile);
-
-uint8_t TI_ForeAnimTime(uint16_t tile);
+#undef TI_LOOKUP
 
 #endif

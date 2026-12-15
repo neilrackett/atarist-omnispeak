@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <stdint.h>
 
 #include "ck_cross.h"
+#include "id_ca.h"
 
 typedef struct VH_BitmapTableEntry
 {
@@ -55,7 +56,27 @@ typedef struct VH_FontChar
 } VH_FontChar;
 
 VH_BitmapTableEntry VH_GetBitmapTableEntry(int bitmapNumber);
-VH_SpriteTableEntry VH_GetSpriteTableEntry(int spriteNumber);
+
+// Inline: every sprite placed and every object clipped reads its entry,
+// a dozen times a frame, and out of line the struct was built field by
+// field in memory and copied back for a caller that wanted two of them.
+static inline VH_SpriteTableEntry VH_GetSpriteTableEntry(int spriteNumber)
+{
+	VH_SpriteTableEntry spriteEntry;
+
+	const uint16_t *spriteTable = (const uint16_t *)(ca_graphChunks[ca_gfxInfoE.hdrSprites]) + spriteNumber * 9;
+	spriteEntry.width = spriteTable[0];
+	spriteEntry.height = spriteTable[1];
+	spriteEntry.originX = (int16_t)spriteTable[2];
+	spriteEntry.originY = (int16_t)spriteTable[3];
+	spriteEntry.xl = (int16_t)spriteTable[4];
+	spriteEntry.yl = (int16_t)spriteTable[5];
+	spriteEntry.xh = (int16_t)spriteTable[6];
+	spriteEntry.yh = (int16_t)spriteTable[7];
+	spriteEntry.shifts = spriteTable[8];
+
+	return spriteEntry;
+}
 
 #ifdef VL_STDL
 // The ST blits in 16-pixel groups, so a sprite whose x is only rounded

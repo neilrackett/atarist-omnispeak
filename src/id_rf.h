@@ -87,6 +87,11 @@ void RF_Shutdown();
 void RF_NewMap(void);
 void RF_RenderTile16(int x, int y, int tile);
 void RF_RenderTile16m(int x, int y, int tile);
+#ifdef VL_STDL
+// Tile graphics have changed (a chunk was loaded, or rewritten in place):
+// the composited pairs the scroll keeps (id_rf.c) are forgotten.
+void RF_ForgetComposites(void);
+#endif
 void RF_ForceRefresh(void);
 void RF_ReplaceTileBlock(int srcx, int srcy, int destx, int desty, int width, int height);
 void RF_ReplaceTiles(uint16_t *tilePtr, int plane, int dstX, int dstY, int width, int height);

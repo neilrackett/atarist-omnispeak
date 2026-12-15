@@ -31,6 +31,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "id_vh.h"
 #ifdef VL_STDL
 #include "id_vl_stdl.h"
+#include "id_rf.h"
 #endif
 #include "ck_cross.h"
 #include "ck_def.h"
@@ -1110,12 +1111,14 @@ void CAL_ExpandGrChunk(int chunk, void *source, int compressedLength)
 		{
 			convBw = 2;
 			convH = 16;
+			RF_ForgetComposites();
 		}
 		else if (chunk >= ca_gfxInfoE.offTiles16m && chunk < ca_gfxInfoE.offTiles16m + ca_gfxInfoE.numTiles16m)
 		{
 			convBw = 2;
 			convH = 16;
 			convMasked = true;
+			RF_ForgetComposites();
 		}
 		else if (chunk >= ca_gfxInfoE.offBitmaps && chunk < ca_gfxInfoE.offBitmaps + ca_gfxInfoE.numBitmaps && ca_graphChunks[ca_gfxInfoE.hdrBitmaps])
 		{

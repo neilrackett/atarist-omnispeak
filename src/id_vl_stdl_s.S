@@ -180,6 +180,108 @@ _vl_stdl_copy_rows:
 	rts
 
 /*
+ * _vl_stdl_copy16: copies a 16x16 tile, 8 bytes a row, between a chunk
+ * or surface and a surface - the tiles a scroll brings into the tile
+ * buffer, and their copies to the pages (id_vl_stdl.c, VL_STDL_Tile16
+ * and VL_STDL_CopyTile16).
+ *
+ *   void vl_stdl_copy16(uint8_t *dst, long dstStride,
+ *                       const uint8_t *src, long srcStride);
+ *
+ * Unrolled: 56 cycles a row, where copy_rows' jump and loop take 74.
+ */
+
+	.globl	_vl_stdl_copy16
+_vl_stdl_copy16:
+	move.l	4(%sp),%a1		/* dst */
+	move.l	8(%sp),%d1		/* dstStride */
+	move.l	12(%sp),%a0		/* src */
+	move.l	16(%sp),%d0		/* srcStride */
+	subq.l	#4,%d1
+	subq.l	#4,%d0
+	.rept	16
+	move.l	(%a0)+,(%a1)+
+	move.l	(%a0),(%a1)
+	add.l	%d0,%a0
+	add.l	%d1,%a1
+	.endr
+	rts
+
+/*
+ * _vl_stdl_tile_run: n 16x16 unmasked tiles, the ith from src[i] (8
+ * bytes a row, rows contiguous) to dst + i * step, on a surface whose
+ * rows are stride bytes apart - a row or column of tiles a scroll
+ * brings into the tile buffer (VL_STDL_TileRun).
+ *
+ *   void vl_stdl_tile_run(uint8_t *dst, long stride, long step,
+ *                         const void *const *src, long n);
+ *
+ * n is at most 32768. About 800 cycles a tile, where a call of
+ * copy16 a tile from C took 1,600.
+ */
+
+	.globl	_vl_stdl_tile_run
+_vl_stdl_tile_run:
+	movem.l	%d2-%d3/%a2,-(%sp)
+	move.l	16(%sp),%a1		/* dst */
+	move.l	20(%sp),%d1		/* stride */
+	move.l	24(%sp),%d2		/* step */
+	move.l	28(%sp),%a2		/* src */
+	move.l	32(%sp),%d3		/* n */
+	move.l	%d1,%d0
+	lsl.l	#4,%d0
+	sub.l	%d0,%d2			/* from below a tile to the next */
+	subq.l	#4,%d1
+	subq.l	#1,%d3
+	bmi.w	9f
+1:	move.l	(%a2)+,%a0
+	.rept	16
+	move.l	(%a0)+,(%a1)+
+	move.l	(%a0)+,(%a1)
+	add.l	%d1,%a1
+	.endr
+	add.l	%d2,%a1
+	dbf	%d3,1b
+9:	movem.l	(%sp)+,%d2-%d3/%a2
+	rts
+
+/*
+ * _vl_stdl_copy_tiles: n 16x16 tiles from one surface to another with
+ * the same row stride, the ith at byte offset off[i] in both - the
+ * dirty-tile refresh's copies from the tile buffer to the page
+ * (VL_STDL_CopyTiles).
+ *
+ *   void vl_stdl_copy_tiles(uint8_t *dst, const uint8_t *src,
+ *                           long stride, const long *off, long n);
+ *
+ * n is at most 32768. About 940 cycles a tile.
+ */
+
+	.globl	_vl_stdl_copy_tiles
+_vl_stdl_copy_tiles:
+	movem.l	%d2-%d3/%a2-%a4,-(%sp)
+	move.l	24(%sp),%a3		/* dst */
+	move.l	28(%sp),%a4		/* src */
+	move.l	32(%sp),%d1		/* stride */
+	move.l	36(%sp),%a2		/* off */
+	move.l	40(%sp),%d3		/* n */
+	subq.l	#4,%d1
+	subq.l	#1,%d3
+	bmi.w	9f
+1:	move.l	(%a2)+,%d0
+	lea	(%a4,%d0.l),%a0
+	lea	(%a3,%d0.l),%a1
+	.rept	16
+	move.l	(%a0)+,(%a1)+
+	move.l	(%a0),(%a1)
+	add.l	%d1,%a0
+	add.l	%d1,%a1
+	.endr
+	dbf	%d3,1b
+9:	movem.l	(%sp)+,%d2-%d3/%a2-%a4
+	rts
+
+/*
  * _vl_stdl_masked_rows: draws rows of a masked graphic's whole groups
  * (5 words a group: the mask, then the four planes) onto 16-pixel
  * groups of a surface - every sprite and foreground tile that is not on

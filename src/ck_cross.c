@@ -66,7 +66,7 @@ void CK_PRINTF_FORMAT(2, 3) CK_Cross_LogMessage(CK_Log_Message_Class_T msgClass,
 		// about 130ms on an 8MHz machine, which in the middle of play
 		// is a stall the measurements then see.
 		if (strncmp(format, "RFMS", 4) && strncmp(format, "PLAY", 4) && strncmp(format, "VARS", 4)
-			&& strncmp(format, "FPS", 3) && strncmp(format, "CADENCE", 7) && strncmp(format, "PAGEHASH", 8))
+			&& strncmp(format, "FPS", 3) && strncmp(format, "CADENCE", 7) && strncmp(format, "PAGEHASH", 8) && strncmp(format, "FRM ", 4))
 #endif
 		fflush(ck_cross_logFile);
 	}

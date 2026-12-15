@@ -38,6 +38,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 #include "id_vl_private.h"
 #include "id_vl_stdl.h"
 #include "id_sd.h"
+#include "id_cfg.h"
 #include "ck_cross.h"
 
 #include <stdlib.h>
@@ -137,14 +138,84 @@ uint32_t vl_stdl_fast, vl_stdl_slow;
 
 
 
+#ifdef CK_STDL_PROFILE
+// Per-frame record for the profile log, kept in memory and written out
+// between demos (VL_STDL_FrameDump), as a log write in the middle of play
+// would itself be the biggest hitch in it. Times are STDL_GetHz38400
+// counts (26us).
+typedef struct VL_STDL_FrameRec
+{
+	uint32_t present;  // when VL_Present was called
+	uint32_t ticsDone; // when the refresh manager's tic wait ended
+	uint16_t vbl;      // _frclock at the present
+	uint16_t flipWait; // spent waiting for the last flip, this frame
+	int16_t sx, sy;    // scroll asked for
+	uint8_t tics;      // tics the next frame's logic advances by
+	uint8_t ntiles;    // tiles copied to the page this frame
+	uint8_t moves;     // pages copied back across their slack
+	uint8_t pad;
+	uint16_t ph[11];   // the refresh manager's phases (id_rf.c RF_PH)
+	uint16_t paceWait; // spent holding the frame back (VL_STDL_PaceFrame)
+} VL_STDL_FrameRec;
+#define VL_STDL_FRAMES 1024
+static VL_STDL_FrameRec vl_stdl_frames[VL_STDL_FRAMES];
+static int vl_stdl_nFrames;
+static uint32_t vl_stdl_flipWaitAcc;
+static uint8_t vl_stdl_movesAcc;
+static uint32_t vl_stdl_paceWaitAcc;
+#endif
+
 static void VL_STDL_WaitFlip(void)
 {
+#ifdef CK_STDL_PROFILE
+	uint32_t t0 = STDL_GetHz38400();
+#endif
 	while (STDL_ScrollWindowPending())
 	{
 		STDL_WaitVBL();
 	}
 	vl_stdl_flipPending = false;
+#ifdef CK_STDL_PROFILE
+	vl_stdl_flipWaitAcc += STDL_GetHz38400() - t0;
+#endif
 }
+
+#ifdef CK_STDL_PROFILE
+void VL_STDL_FrameNote(int tics, int ntiles, const uint32_t *ph)
+{
+	if (vl_stdl_nFrames == 0 || vl_stdl_nFrames > VL_STDL_FRAMES)
+		return;
+	VL_STDL_FrameRec *r = &vl_stdl_frames[vl_stdl_nFrames - 1];
+	r->ticsDone = STDL_GetHz38400();
+	r->tics = (uint8_t)(tics > 255 ? 255 : tics);
+	r->ntiles = (uint8_t)(ntiles > 255 ? 255 : ntiles);
+	for (int i = 0; i < 11; ++i)
+		r->ph[i] = (uint16_t)(ph[i] > 65535 ? 65535 : ph[i]);
+}
+
+void VL_STDL_FrameDump(const char *what)
+{
+	int n = vl_stdl_nFrames > VL_STDL_FRAMES ? VL_STDL_FRAMES : vl_stdl_nFrames;
+	if (!what)
+	{
+		// Start again (a demo is starting).
+		vl_stdl_nFrames = 0;
+		return;
+	}
+	CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "FRAMES %s: %d (vbl present ticsdone flipwait tics ntiles moves sx sy ph0-10 pacewait)\n", what, n);
+	for (int i = 0; i < n; ++i)
+	{
+		VL_STDL_FrameRec *r = &vl_stdl_frames[i];
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "FRM %u %lu %lu %u %u %u %u %d %d %u %u %u %u %u %u %u %u %u %u %u %u\n",
+			(unsigned)r->vbl, (unsigned long)r->present, (unsigned long)r->ticsDone,
+			(unsigned)r->flipWait, (unsigned)r->tics, (unsigned)r->ntiles, (unsigned)r->moves,
+			(int)r->sx, (int)r->sy,
+			r->ph[0], r->ph[1], r->ph[2], r->ph[3], r->ph[4], r->ph[5], r->ph[6], r->ph[7], r->ph[8], r->ph[9], r->ph[10],
+			(unsigned)r->paceWait);
+	}
+	vl_stdl_nFrames = 0;
+}
+#endif
 
 #ifdef CK_STDL_PROFILE
 // A hash of every page of a surface, for the profile log: demos are
@@ -695,6 +766,12 @@ extern void vl_stdl_copy_rows(uint8_t *dst, long dstStride, const uint8_t *src, 
 // id_vl_stdl_s.S: rows of whole masked groups onto whole groups.
 extern void vl_stdl_masked_rows(uint8_t *dst, long dstStride, const uint16_t *src, long srcStride,
 	long groups, long rows);
+// id_vl_stdl_s.S: a 16x16 tile, 8 bytes a row.
+extern void vl_stdl_copy16(uint8_t *dst, long dstStride, const uint8_t *src, long srcStride);
+// id_vl_stdl_s.S: a run of unmasked 16x16 tiles onto a surface.
+extern void vl_stdl_tile_run(uint8_t *dst, long stride, long step, const void *const *src, long n);
+// id_vl_stdl_s.S: 16x16 tiles between surfaces of one stride.
+extern void vl_stdl_copy_tiles(uint8_t *dst, const uint8_t *src, long stride, const long *off, long n);
 
 #if defined(CK_STDL_PROFILE) && CK_STDL_PROFILE == 2
 // The assembler's C twins: a profiling build with CK_STDL_PROFILE=2 draws
@@ -735,8 +812,26 @@ static void vl_stdl_masked_rows_c(uint8_t *dst, long dstStride, const uint16_t *
 		dst += dstStride;
 	}
 }
+static void vl_stdl_copy16_c(uint8_t *dst, long dstStride, const uint8_t *src, long srcStride)
+{
+	vl_stdl_copy_rows_c(dst, dstStride, src, srcStride, 2, 16);
+}
+static void vl_stdl_tile_run_c(uint8_t *dst, long stride, long step, const void *const *src, long n)
+{
+	for (long i = 0; i < n; ++i, dst += step)
+		vl_stdl_copy_rows_c(dst, stride, (const uint8_t *)src[i], 8, 2, 16);
+}
+
+static void vl_stdl_copy_tiles_c(uint8_t *dst, const uint8_t *src, long stride, const long *off, long n)
+{
+	for (long i = 0; i < n; ++i)
+		vl_stdl_copy_rows_c(dst + off[i], stride, src + off[i], stride, 2, 16);
+}
 #define vl_stdl_copy_rows vl_stdl_copy_rows_c
 #define vl_stdl_masked_rows vl_stdl_masked_rows_c
+#define vl_stdl_copy16 vl_stdl_copy16_c
+#define vl_stdl_tile_run vl_stdl_tile_run_c
+#define vl_stdl_copy_tiles vl_stdl_copy_tiles_c
 #endif
 
 static void VL_STDL_SurfaceToSurface(void *src_surface, void *dst_surface, int x, int y, int sx, int sy, int sw, int sh)
@@ -1237,6 +1332,146 @@ static void VL_STDL_MaskedBlitToSurface(void *src, void *dst_surface, int x, int
 }
 
 // ===================================================================
+// The refresh manager's 16x16 tiles (contract in id_vl_stdl.h)
+// ===================================================================
+
+// A tile at pixel (x, y) of a surface lies on whole groups and inside it.
+static inline bool VL_STDL_TileFits(const VL_STDL_Surface *surf, int x, int y)
+{
+	return !(x & 15) && (unsigned)x < (unsigned)(surf->groups << 4)
+		&& (unsigned)y <= (unsigned)(surf->h - 16);
+}
+
+static inline uint8_t *VL_STDL_TileAt(VL_STDL_Surface *surf, int x, int y)
+{
+	return VL_STDL_Target(surf)->pixels + (uint32_t)((uint16_t)y * (uint16_t)surf->stride) + (x >> 4) * 8;
+}
+
+void VL_STDL_TileRun(void *dst_surface, int x, int y, int dx, int dy,
+	const void *const *bg, const void *const *fg, int n)
+{
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)dst_surface;
+	if (n <= 0)
+		return;
+	VL_STDL_Writable(surf);
+	uint8_t *pixels = VL_STDL_Target(surf)->pixels;
+	long stride = surf->stride;
+
+	// The usual run: every tile on the surface's groups, a background
+	// for each and nothing over it (the scroll composites what has a
+	// foreground). The tiles are a line, so the ends fitting is all of
+	// them fitting.
+	if (!(dx & 15) && !(dy & 15) && VL_STDL_TileFits(surf, x, y)
+		&& VL_STDL_TileFits(surf, x + (n - 1) * dx, y + (n - 1) * dy))
+	{
+		int i = 0;
+		while (i < n && bg[i] && !fg[i])
+			++i;
+		if (i == n)
+		{
+#ifdef CK_STDL_PROFILE
+			vl_stdl_blits += n;
+#endif
+			vl_stdl_tile_run(pixels + (uint32_t)((uint16_t)y * (uint16_t)stride) + (x >> 4) * 8, stride,
+				(long)dy * stride + (dx >> 4) * 8, bg, n);
+			return;
+		}
+	}
+
+	for (int i = 0; i < n; ++i, x += dx, y += dy)
+	{
+		if (!VL_STDL_TileFits(surf, x, y))
+		{
+			if (bg[i])
+				VL_STDL_UnmaskedToSurface((void *)bg[i], dst_surface, x, y, 16, 16);
+			if (fg[i])
+				VL_STDL_MaskedBlitToSurface((void *)fg[i], dst_surface, x, y, 16, 16);
+			continue;
+		}
+		uint8_t *d = pixels + (uint32_t)((uint16_t)y * (uint16_t)stride) + (x >> 4) * 8;
+		if (bg[i])
+		{
+			VL_STDL_COUNTBLIT();
+			vl_stdl_copy16(d, stride, (const uint8_t *)bg[i], 8);
+		}
+		if (fg[i])
+		{
+			VL_STDL_COUNTBLIT();
+			vl_stdl_masked_rows(d, stride, (const uint16_t *)fg[i], 10, 1, 16);
+		}
+	}
+}
+
+void VL_STDL_ComposeTile(uint8_t *dst, const void *bg, const void *fg)
+{
+	vl_stdl_copy16(dst, 8, (const uint8_t *)bg, 8);
+	vl_stdl_masked_rows(dst, 8, (const uint16_t *)fg, 10, 1, 16);
+}
+
+void VL_STDL_Tile16m(void *dst_surface, int x, int y, const void *src)
+{
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)dst_surface;
+	if (!VL_STDL_TileFits(surf, x, y))
+	{
+		VL_STDL_MaskedBlitToSurface((void *)src, dst_surface, x, y, 16, 16);
+		return;
+	}
+	VL_STDL_COUNTBLIT();
+	VL_STDL_Writable(surf);
+	vl_stdl_masked_rows(VL_STDL_TileAt(surf, x, y), surf->stride, (const uint16_t *)src, 10, 1, 16);
+}
+
+void VL_STDL_CopyTiles(void *src_surface, void *dst_surface, const uint8_t *tx, const uint8_t *ty, int n)
+{
+	VL_STDL_Surface *src = (VL_STDL_Surface *)src_surface;
+	VL_STDL_Surface *dst = (VL_STDL_Surface *)dst_surface;
+	if (n <= 0)
+		return;
+	STDL_Surface *ss = VL_STDL_Target(src);
+	STDL_Surface *ds = VL_STDL_Target(dst);
+	// SurfaceToSurface's fast path, for whole tiles: anything else goes
+	// through it.
+	bool direct = ss->mask == NULL && ds->mask == NULL;
+	unsigned maxX = (unsigned)((ss->w < ds->w ? ss->w : ds->w) - 16);
+	unsigned maxY = (unsigned)((ss->h < ds->h ? ss->h : ds->h) - 16);
+	VL_STDL_Writable(dst);
+	const uint8_t *sp = ss->pixels;
+	uint8_t *dp = ds->pixels;
+	long sStride = ss->stride, dStride = ds->stride;
+	// Offsets of tiles to copy, gathered and handed over a batch at a time.
+	long off[32];
+	int m = 0;
+	for (int i = 0; i < n; ++i)
+	{
+		int x = tx[i] * 16, y = ty[i] * 16;
+		if (!direct || (unsigned)x > maxX || (unsigned)y > maxY)
+		{
+			VL_STDL_SurfaceToSurface(src_surface, dst_surface, x, y, x, y, 16, 16);
+			continue;
+		}
+		VL_STDL_COUNTBLIT();
+#ifdef CK_STDL_PROFILE
+		// Counted as SurfaceToSurface counts it, so the profile log's
+		// counts compare with builds from before this existed.
+		vl_stdl_fast++;
+#endif
+		if (sStride != dStride)
+		{
+			vl_stdl_copy16(dp + (uint32_t)((uint16_t)y * (uint16_t)dStride) + tx[i] * 8, dStride,
+				sp + (uint32_t)((uint16_t)y * (uint16_t)sStride) + tx[i] * 8, sStride);
+			continue;
+		}
+		off[m++] = (long)(uint32_t)((uint16_t)y * (uint16_t)sStride) + tx[i] * 8;
+		if (m == 32)
+		{
+			vl_stdl_copy_tiles(dp, sp, sStride, off, m);
+			m = 0;
+		}
+	}
+	vl_stdl_copy_tiles(dp, sp, sStride, off, m);
+}
+
+// ===================================================================
 // 1bpp sources (fonts, intro pictures, sprite masks)
 // ===================================================================
 
@@ -1716,6 +1951,74 @@ void VL_STDL_PaceVBLs(int n)
 	last = now;
 }
 
+// The game's frame pacing (contract in id_vl_stdl.h).
+// Automatic pacing goes no slower than 3 VBLs a frame (16.7 a second
+// at 50Hz): a frame that needs more is shown late instead, which was
+// better than holding everything to 4 for the sake of a few. A fixed
+// pace can be set up to VL_STDL_PACE_FIXED_MAX.
+#define VL_STDL_PACE_MAX 3
+#define VL_STDL_PACE_FIXED_MAX 6
+// Frames in a row that must fit in one VBL fewer before automatic
+// pacing speeds up: about two seconds.
+#define VL_STDL_PACE_RELAX 40
+static int vl_stdl_paceCfg = -1;  // vl_frameVBLs: 0 automatic, n a fixed n
+static int vl_stdl_paceN = 1;     // automatic: VBLs a frame is shown for now
+static int vl_stdl_paceEarly;     // automatic: frames in a row that fitted in fewer
+static uint32_t vl_stdl_paceLast; // _frclock at the last frame's present
+
+void VL_STDL_PaceFrame(void)
+{
+	volatile uint32_t *frclock = (volatile uint32_t *)0x466;
+	if (vl_stdl_paceCfg < 0)
+	{
+		vl_stdl_paceCfg = CFG_GetConfigInt("vl_frameVBLs", 0);
+		if (vl_stdl_paceCfg < 0 || vl_stdl_paceCfg > VL_STDL_PACE_FIXED_MAX)
+			vl_stdl_paceCfg = 0;
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: frames paced %s%d VBLs\n",
+			vl_stdl_paceCfg ? "to " : "automatically, up to ", vl_stdl_paceCfg ? vl_stdl_paceCfg : VL_STDL_PACE_MAX);
+	}
+	uint32_t now = *frclock;
+	// VBLs since the last present: what this frame would be shown after
+	// with no pacing (the flip comes at the VBL after the present).
+	uint32_t took = now - vl_stdl_paceLast;
+	// After a stall (a load, a menu) start again from here.
+	if (took > 2 * VL_STDL_PACE_FIXED_MAX)
+	{
+		vl_stdl_paceLast = now;
+		vl_stdl_paceEarly = 0;
+		return;
+	}
+	int n = vl_stdl_paceCfg;
+	if (!n)
+	{
+		// A late frame sets the pace at once: that frame is late either
+		// way, and the next ones are likely to be as slow. Speeding up
+		// waits until the frames have fitted in fewer VBLs for a while,
+		// so that a pace on the edge between two does not alternate.
+		if (took >= (uint32_t)vl_stdl_paceN)
+		{
+			if (took > (uint32_t)vl_stdl_paceN)
+				vl_stdl_paceN = took < VL_STDL_PACE_MAX ? (int)took : VL_STDL_PACE_MAX;
+			vl_stdl_paceEarly = 0;
+		}
+		else if (++vl_stdl_paceEarly >= VL_STDL_PACE_RELAX)
+		{
+			vl_stdl_paceN--;
+			vl_stdl_paceEarly = 0;
+		}
+		n = vl_stdl_paceN;
+	}
+#ifdef CK_STDL_PROFILE
+	uint32_t t0 = STDL_GetHz38400();
+#endif
+	while ((now = *frclock) - vl_stdl_paceLast < (uint32_t)n)
+		STDL_WaitVBL();
+#ifdef CK_STDL_PROFILE
+	vl_stdl_paceWaitAcc += STDL_GetHz38400() - t0;
+#endif
+	vl_stdl_paceLast = now;
+}
+
 bool VL_STDL_SmoothScroll(void)
 {
 	return !vl_stdl_copyPresent || vl_stdl_copyStep == 1;
@@ -1744,6 +2047,9 @@ static void VL_STDL_ScrollSurface(void *surface, int x, int y)
 			{
 				uint8_t *target = (shift < 0) ? hi : surf->lo[p];
 				VL_STDL_Writable(surf);
+#ifdef CK_STDL_PROFILE
+				vl_stdl_movesAcc++;
+#endif
 				memmove(target, surf->page[p]->pixels, pageBytes);
 				newBase = target + shift;
 			}
@@ -1804,6 +2110,22 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 		surf->activePage ^= 1;
 
 #ifdef CK_STDL_PROFILE
+	if (vl_stdl_nFrames < VL_STDL_FRAMES)
+	{
+		VL_STDL_FrameRec *r = &vl_stdl_frames[vl_stdl_nFrames++];
+		r->present = STDL_GetHz38400();
+		r->ticsDone = r->present;
+		r->vbl = (uint16_t)*(volatile uint32_t *)0x466;
+		r->flipWait = (uint16_t)(vl_stdl_flipWaitAcc > 65535 ? 65535 : vl_stdl_flipWaitAcc);
+		r->sx = (int16_t)scrlX;
+		r->sy = (int16_t)scrlY;
+		r->moves = vl_stdl_movesAcc;
+		r->tics = r->ntiles = 0;
+		r->paceWait = (uint16_t)(vl_stdl_paceWaitAcc > 65535 ? 65535 : vl_stdl_paceWaitAcc);
+	}
+	vl_stdl_paceWaitAcc = 0;
+	vl_stdl_flipWaitAcc = 0;
+	vl_stdl_movesAcc = 0;
 	{
 		static uint32_t presents, lastMs, lastBlits, lastVbl;
 		static uint16_t vblHist[6];

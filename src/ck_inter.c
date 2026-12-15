@@ -1727,7 +1727,13 @@ void CK_PlayDemo(int demoNumber)
 	if (ck_inHighScores)
 		CK_OverlayHighScores();
 
+#if defined(VL_STDL) && defined(CK_STDL_PROFILE)
+	VL_STDL_FrameDump(NULL);
+#endif
 	CK_PlayLoop();
+#if defined(VL_STDL) && defined(CK_STDL_PROFILE)
+	VL_STDL_FrameDump("demo");
+#endif
 	IN_DemoStopPlaying();
 
 	// We have to get rid of the demo buffer, as if we want to play it

@@ -792,6 +792,7 @@ void CK_OverlayForegroundTile(int fgTile, int overlayTile)
 			dst[row * 5 + 1 + p] |= overlayColor;
 		}
 	}
+	RF_ForgetComposites();
 #else
 	src = src ? src : nullTile;
 
@@ -2263,6 +2264,48 @@ static uint32_t pl_ph[8], pl_last, pl_frames;
 #define CK_PL_PROF(i)
 #endif
 
+static inline bool CK_ObjectsOverlap(const CK_object *a, const CK_object *b)
+{
+	return (a->clipRects.unitX2 > b->clipRects.unitX1) &&
+		(a->clipRects.unitX1 < b->clipRects.unitX2) &&
+		(a->clipRects.unitY1 < b->clipRects.unitY2) &&
+		(a->clipRects.unitY2 > b->clipRects.unitY1);
+}
+
+// The first pair the play loop's collision pass acts on: active objects
+// a then b, b after a in the list, overlapping, with a collide function
+// between them. 1 if there is one, 0 if there is none, and 2 for a list
+// longer than the object array, which only a broken one could be: the
+// pass then walks it from the start, as it always has.
+static int CK_FirstCollision(CK_object **pa, CK_object **pb)
+{
+	CK_object *active[CK_MAX_OBJECTS + 1];
+	int n = 0;
+	for (CK_object *obj = ck_keenObj; obj; obj = obj->next)
+	{
+		if (!obj->active)
+			continue;
+		if (n == CK_MAX_OBJECTS + 1)
+			return 2;
+		active[n++] = obj;
+	}
+	for (int i = 0; i < n; ++i)
+	{
+		CK_object *a = active[i];
+		for (int j = i + 1; j < n; ++j)
+		{
+			CK_object *b = active[j];
+			if (CK_ObjectsOverlap(a, b) && (a->currentAction->collide || b->currentAction->collide))
+			{
+				*pa = a;
+				*pb = b;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
 void CK_PlayLoop()
 {
 	StartMusic(ck_gameState.currentLevel);
@@ -2360,28 +2403,46 @@ void CK_PlayLoop()
 		if (ck_keenState.platform)
 			CK_KeenRidePlatform(ck_keenObj);
 
-		for (CK_object *currentObj = ck_keenObj; currentObj; currentObj = currentObj->next)
 		{
-			// Some strange Keen4 stuff here. Ignoring for now.
+			CK_object *currentObj, *collideObj;
+			// Nothing happens in this loop until a pair overlaps and one
+			// of them has a collide function: until then it only reads.
+			// Every pair it reads is a pair of active objects, in list
+			// order, but walking the list to find them visits each
+			// inactive object once per active one before it - a few
+			// hundred steps a frame, about 2ms on an 8MHz 68000. So
+			// the active objects are gathered once, and the pairs read
+			// from them in the same order up to the first that does
+			// something; the loop takes over there, exactly as if it
+			// had walked to it, since nothing has changed on the way.
+			int first = CK_FirstCollision(&currentObj, &collideObj);
+			if (first == 0)
+				goto collisions_done;
+			if (first == 1)
+				goto collide;
 
-			if (!currentObj->active)
-				continue;
-			for (CK_object *collideObj = currentObj->next; collideObj; collideObj = collideObj->next)
+			for (currentObj = ck_keenObj; currentObj; currentObj = currentObj->next)
 			{
-				if (!collideObj->active)
-					continue;
+				// Some strange Keen4 stuff here. Ignoring for now.
 
-				if ((currentObj->clipRects.unitX2 > collideObj->clipRects.unitX1) &&
-					(currentObj->clipRects.unitX1 < collideObj->clipRects.unitX2) &&
-					(currentObj->clipRects.unitY1 < collideObj->clipRects.unitY2) &&
-					(currentObj->clipRects.unitY2 > collideObj->clipRects.unitY1))
+				if (!currentObj->active)
+					continue;
+				for (collideObj = currentObj->next; collideObj; collideObj = collideObj->next)
 				{
-					if (currentObj->currentAction->collide)
-						currentObj->currentAction->collide(currentObj, collideObj);
-					if (collideObj->currentAction->collide)
-						collideObj->currentAction->collide(collideObj, currentObj);
+					if (!collideObj->active)
+						continue;
+
+					if (CK_ObjectsOverlap(currentObj, collideObj))
+					{
+					collide:
+						if (currentObj->currentAction->collide)
+							currentObj->currentAction->collide(currentObj, collideObj);
+						if (collideObj->currentAction->collide)
+							collideObj->currentAction->collide(collideObj, currentObj);
+					}
 				}
 			}
+		collisions_done:;
 		}
 		CK_PL_PROF(2);
 #ifdef CK_STDL_PROFILE

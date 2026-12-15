@@ -83,6 +83,20 @@ measured.
   a tokenizer that walks its buffer directly, and the big-endian font
   fix (the cache manager was byte-swapping a header the font reader
   already read byte-wise).
+- The refresh manager's tiles go through calls of their own
+  (`VL_STDL_TileRun`, `VL_STDL_CopyTiles`, `VL_STDL_Tile16m`): a row or
+  column brought in by a scroll is drawn in one call, the dirty tiles
+  are copied to the page in batches, and the copying is unrolled
+  68000 assembly. Through the generic blits, one call a tile, a tile
+  spent as long on calls and clipping as on its pixels. A background
+  tile with a foreground tile over it is drawn from a 256-entry cache
+  of the two composited (`RFL_Composite` in `src/id_rf.c`), since a
+  level repeats the same few hundred pairs and the masked draw costs
+  two and a half times the copy. The tileinfo lookups and the sprite
+  table lookup are inline, and the play loop's collision pass first
+  finds whether any pair touches at all, which most frames none does.
+- `VL_STDL_PaceFrame` holds each frame of play back to a steady number
+  of VBLs (`vl_frameVBLs`, below).
 
 ## Performance
 
@@ -130,6 +144,39 @@ shipped `OMNISPK.CFG` sets `rf_maxTics = 10`, which keeps real time
 down to 7 fps. The trade is a coarser physics step when a frame is that
 slow. Demo playback ignores the setting and always uses a fixed 3 tics
 a frame, so that a demo replays identically regardless of speed.
+
+### Frame pacing
+
+On a plain STE scrolling felt jerky even with hardware scrolling, and
+the frame rate was not the cause. The demos, run with their fixed pace
+of 3 tics lifted (the profiling build's `rf_demoFree`) so frames come
+as fast as the work allows, as in play, showed frames for uneven
+numbers of VBLs:
+
+| Build | 1 VBL | 2 | 3 | 4 | 5+ | fps |
+| --- | --- | --- | --- | --- | --- | --- |
+| Before the tile work | 16% | 51% | 19% | 7% | 7% | 20.9 |
+| Tile work, unpaced (`vl_frameVBLs = 1`) | 21% | 55% | 16% | 3% | 5% | 23.1 |
+| Tile work, paced (default) | 0% | 27% | 67% | 2% | 4% | 17.6 |
+
+A frame's logic moves everything by the time since the last frame, so
+a frame shown for one VBL after one shown for three moves the scroll
+three times as far for a third of the time. The uneven frames are the
+ones that cross a tile boundary: a row or column of 21 or 14 new tiles
+cost about 79 ms of work against 39 ms for a frame without one. The
+tile work above brings those to about 59 ms and 36 ms, which still
+straddles two VBLs, so `VL_STDL_PaceFrame` holds frames to the
+slowest common pace, 3 VBLs (16.7 fps) while scrolling, and steps down
+to 2 after about two seconds of frames that fit. The 70 Hz game clock
+against 50 Hz VBLs still makes 3-VBL frames advance 4 or 5 tics, by
+4, 4, 4, 4, 5. On a plain ST pacing costs less: 14.2 fps against 15.0
+unpaced, with frames whose time differs from the last falling from 61%
+to 33%.
+
+A third page would not help: a frame waited about 0.27 ms on average
+for the previous flip, so the CPU was never held up by the display.
+Triple buffering helps a machine whose frames finish faster than the
+flips; on an 8MHz 68000 the frames are the slow part.
 
 The music replay costs real frame time on a slow machine: the sound
 service runs at 560 Hz while a track plays and 140 Hz when it does not,

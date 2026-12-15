@@ -85,10 +85,47 @@ void VL_STDL_FizzleShow(bool always);
 // only moves at each VBL, by 1 or 2 tics, so "2 tics" is sometimes one
 // VBL and sometimes three.
 void VL_STDL_PaceVBLs(int n);
+// The game's frame pacing, called by the refresh manager just before it
+// presents a frame: holds the frame back until it has been the set
+// number of VBLs since the last. A frame shown for two VBLs, then one,
+// then three moves the scroll and sprites by uneven steps for even
+// time, which is the jerkiness, and a 68000 at 8MHz takes from one to
+// three VBLs a frame. OMNISPK.CFG's vl_frameVBLs sets the number: 1
+// paces nothing, 2 to 6 hold every frame to that many, and 0, the
+// default, uses the fewest (up to 3) that recent frames have all fitted
+// in, moving up at once when one does not and back down once they have
+// fitted in fewer for a while.
+void VL_STDL_PaceFrame(void);
 // False where presenting cannot scroll by single pixels (a plain ST:
 // no scroll registers and no BLiTTER), so a scroller would jump.
 bool VL_STDL_SmoothScroll(void);
+// The refresh manager's 16x16 tiles (id_rf.c). A scroll brings a row or
+// column of up to 21 into the tile buffer, a background tile and maybe a
+// foreground one for each, and the dirty-tile refresh copies each to
+// both pages. Through the generic blits, one call a tile, a tile spent
+// as long on calls, checks and clipping as on its copying. A tile off
+// the surface's groups goes the generic way.
+//
+// TileRun: n tiles into a surface, the ith at pixel (x + i * dx,
+// y + i * dy): the converted unmasked tile bg[i], then the converted
+// masked tile fg[i] over it, each skipped where NULL.
+void VL_STDL_TileRun(void *dst_surface, int x, int y, int dx, int dy,
+	const void *const *bg, const void *const *fg, int n);
+// ComposeTile: what drawing the converted unmasked tile bg and then the
+// converted masked tile fg leaves in a tile's place, as 16 rows of 8
+// bytes at dst, for TileRun to draw as an unmasked tile.
+void VL_STDL_ComposeTile(uint8_t *dst, const void *bg, const void *fg);
+// Tile16m: a converted masked tile at pixel (x, y), over what is there.
+void VL_STDL_Tile16m(void *dst_surface, int x, int y, const void *src);
+// CopyTiles: n tiles, the ith at tile column tx[i], row ty[i], from one
+// surface to the same place on another.
+void VL_STDL_CopyTiles(void *src_surface, void *dst_surface, const uint8_t *tx, const uint8_t *ty, int n);
+
 #ifdef CK_STDL_PROFILE
 uint32_t VL_STDL_HashPages(void *surface);
+// Per-frame records (profile log): the refresh manager notes each
+// frame's tics and tiles after its present, and a demo's end dumps them.
+void VL_STDL_FrameNote(int tics, int ntiles, const uint32_t *ph);
+void VL_STDL_FrameDump(const char *what);
 #endif
 #endif

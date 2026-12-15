@@ -44,23 +44,7 @@ static VH_BitmapTableEntry VH_GetMaskedBitmapTableEntry(int bitmapNumber)
 	return bitmapEntry;
 }
 
-VH_SpriteTableEntry VH_GetSpriteTableEntry(int spriteNumber)
-{
-	VH_SpriteTableEntry spriteEntry;
-
-	uint16_t *spriteTable = (uint16_t *)(ca_graphChunks[ca_gfxInfoE.hdrSprites]);
-	spriteEntry.width = spriteTable[spriteNumber * 9];
-	spriteEntry.height = spriteTable[spriteNumber * 9 + 1];
-	spriteEntry.originX = (int16_t)spriteTable[spriteNumber * 9 + 2];
-	spriteEntry.originY = (int16_t)spriteTable[spriteNumber * 9 + 3];
-	spriteEntry.xl = (int16_t)spriteTable[spriteNumber * 9 + 4];
-	spriteEntry.yl = (int16_t)spriteTable[spriteNumber * 9 + 5];
-	spriteEntry.xh = (int16_t)spriteTable[spriteNumber * 9 + 6];
-	spriteEntry.yh = (int16_t)spriteTable[spriteNumber * 9 + 7];
-	spriteEntry.shifts = spriteTable[spriteNumber * 9 + 8];
-
-	return spriteEntry;
-}
+// VH_GetSpriteTableEntry is inline, in id_vh.h.
 
 VH_ShiftedSprite *VH_GetShiftedSprite(int chunk)
 {

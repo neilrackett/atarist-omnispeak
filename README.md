@@ -57,6 +57,15 @@ motion rather than skipping ahead. The DOS value of 5 does that below
 the shipped file sets 10: real speed down to 7 frames a second, at the
 cost of bigger jumps between collision checks when it is that slow.
 
+`vl_frameVBLs` sets how evenly frames are shown. An 8MHz machine takes
+one to three 50Hz screen refreshes to draw a frame, and frames shown
+for uneven times make scrolling look jerky even when the frame rate is
+fine. By default (0) the game holds every frame to the fewest refreshes
+that recent frames have all fitted in, up to 3. Set 1 to show each frame
+as soon as it is ready, as earlier versions did: a slightly higher
+frame rate, but less even. Set 2 to 6 to hold every frame to exactly
+that many.
+
 ## Work in progress
 
 Keen 4 is the episode played so far: from the intro, through the menus

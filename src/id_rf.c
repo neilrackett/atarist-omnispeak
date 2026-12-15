@@ -42,14 +42,18 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 // Where a frame goes, in milliseconds per 64 frames. The phases match
 // the calls in RF_Refresh below; "logic" is everything outside it.
 #include <stdl/stdl.h>
-static uint32_t rf_ph[10], rf_phLast, rf_phFrames;
+static uint32_t rf_ph[11], rf_phLast, rf_phFrames;
+// The same phases for the frame in hand, in STDL_GetHz38400 counts, for
+// the per-frame records (VL_STDL_FrameNote).
+static uint32_t rf_fph[11], rf_fphLast;
 extern uint32_t ck_varLookups;
 uint32_t CK_VAR_ProfileLookupLoop(uint32_t iters);
 static bool rf_varsCalibrated;
 static uint32_t rf_nTiles;
 extern uint32_t vl_stdl_fast, vl_stdl_slow;
 extern uint32_t sd_stdl_serviceMs, sd_stdl_serviceCalls;
-#define RF_PH(i) do { uint32_t n = STDL_GetTicks(); rf_ph[i] += n - rf_phLast; rf_phLast = n; } while (0)
+#define RF_PH(i) do { uint32_t n = STDL_GetTicks(); rf_ph[i] += n - rf_phLast; rf_phLast = n; \
+	uint32_t f = STDL_GetHz38400(); rf_fph[i] += f - rf_fphLast; rf_fphLast = f; } while (0)
 #else
 #define RF_PH(i)
 #endif
@@ -167,6 +171,11 @@ int rf_maxTics = 5;
 // Number of ticks per frame during demo record/playback.
 // Must be 3 (23Hz) for demo compatibility.
 int rf_demoTics = 3;
+#ifdef CK_STDL_PROFILE
+// Profiling: demos run without waiting for their tics, so frames come as
+// fast as the work allows, as in play, while the game does the same.
+static int rf_demoFree;
+#endif
 
 // Block dirty state
 #define RF_BUFFER_SIZE (RF_BUFFER_WIDTH_TILES * RF_BUFFER_HEIGHT_TILES)
@@ -229,6 +238,22 @@ static inline void RFL_PushDirty(int page, int offset)
 {
 	if (rf_dirtyCount[page] < RF_BUFFER_SIZE)
 		rf_dirtyList[page][rf_dirtyCount[page]++] = (uint16_t)offset;
+}
+
+// Marks a cell 1 on all of pages pages: RFL_MarkBlockDirty(x, y, 1, -1)
+// for callers marking a row or column of cells, which read the page
+// count through the backend once rather than once a cell.
+static inline void RFL_MarkBlockDirtyAll(int x, int y, int pages)
+{
+	if (x >= RF_BUFFER_WIDTH_TILES || y >= RF_BUFFER_HEIGHT_TILES)
+		return;
+	int offset = RFL_DirtyOffset(x, y);
+	for (int page = 0; page < pages; ++page)
+	{
+		if (!rf_dirtyBlocks[page][offset])
+			RFL_PushDirty(page, offset);
+		rf_dirtyBlocks[page][offset] = 1;
+	}
 }
 
 void RFL_MarkBlockDirty(int x, int y, int val, int page)
@@ -703,6 +728,9 @@ void RF_Startup()
 	rf_minTics = CFG_GetConfigInt("rf_minTics", 2);
 	rf_maxTics = CFG_GetConfigInt("rf_maxTics", 5);
 	rf_demoTics = CFG_GetConfigInt("rf_demoTics", 3);
+#ifdef CK_STDL_PROFILE
+	rf_demoFree = CFG_GetConfigInt("rf_demoFree", 0);
+#endif
 
 	CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "RF_Startup: tileBuffer = (%d×%d), minTics = %d, maxTics = %d, demoTics = %d\n", RF_BUFFER_WIDTH_PIXELS, RF_BUFFER_HEIGHT_PIXELS, rf_minTics, rf_maxTics, rf_demoTics);
 }
@@ -744,9 +772,26 @@ void RF_NewMap(void)
 	SD_SetSpriteSync(1);
 }
 
+#ifdef VL_STDL
+// A tile's chunk straight from the cache's table. CA_GetGrChunk is for
+// a chunk that is out of range or not cached, which a tile in view
+// never is (RF_MarkTileGraphics caches the level's), so only a missing
+// one goes through it, for its checks, warning and caching.
+static inline void *RFL_TileChunk(int base, int tile, const char *what, bool required)
+{
+	unsigned chunk = (unsigned)(base + tile);
+	void *p = chunk < CA_MAX_GRAPH_CHUNKS ? ca_graphChunks[chunk] : NULL;
+	return p ? p : CA_GetGrChunk(base, tile, what, required);
+}
+#endif
+
 void RF_RenderTile16(int x, int y, int tile)
 {
+#ifdef VL_STDL
+	void *src = RFL_TileChunk(ca_gfxInfoE.offTiles16, tile, "Tile16", false);
+#else
 	void *src = CA_GetGrChunk(ca_gfxInfoE.offTiles16, tile, "Tile16", false);
+#endif
 
 	// Some levels, notably Keen 6's "Guard Post 3" use empty background tiles (i.e. tiles with offset
 	// FFFFFF in EGAHEAD). CA_CacheGrChunk() leaves these as NULL pointers. As we'd otherwise crash,
@@ -755,14 +800,23 @@ void RF_RenderTile16(int x, int y, int tile)
 	if (!src)
 		return;
 
+#ifdef VL_STDL
+	const void *none = NULL;
+	VL_STDL_TileRun(rf_tileBuffer, x * 16, y * 16, 0, 0, (const void *const *)&src, &none, 1);
+#else
 	VL_UnmaskedToSurface(src, rf_tileBuffer, x * 16, y * 16, 16, 16);
+#endif
 }
 
 void RF_RenderTile16m(int x, int y, int tile)
 {
 	if (!tile)
 		return;
+#ifdef VL_STDL
+	VL_STDL_Tile16m(rf_tileBuffer, x * 16, y * 16, RFL_TileChunk(ca_gfxInfoE.offTiles16m, tile, "Tile16m", true));
+#else
 	VL_MaskedBlitToSurface(CA_GetGrChunk(ca_gfxInfoE.offTiles16m, tile, "Tile16m", true), rf_tileBuffer, x * 16, y * 16, 16, 16);
+#endif
 }
 
 void RF_ForceRefresh(void)
@@ -896,8 +950,13 @@ void RFL_RenderForeTiles()
 			continue;
 		if (!(TI_ForeMisc(tile) & 0x80))
 			continue;
+#ifdef VL_STDL
+		VL_STDL_Tile16m(vl_emuegavgaadapter.screen, RF_TileToPixel(bufferX), RF_TileToPixel(bufferY),
+			RFL_TileChunk(ca_gfxInfoE.offTiles16m, tile, "Tile16m", true));
+#else
 		VL_MaskedBlitToScreen(CA_GetGrChunk(ca_gfxInfoE.offTiles16m, tile, "Tile16m", true),
 			RF_TileToPixel(bufferX), RF_TileToPixel(bufferY), 16, 16);
+#endif
 	}
 #else
 	for (int stx = scrollXtile; stx < scrollXtile + RF_BUFFER_WIDTH_TILES; ++stx)
@@ -917,6 +976,158 @@ void RFL_RenderForeTiles()
 }
 
 
+#ifdef VL_STDL
+// Background and foreground tiles composited, for the tiles a scroll
+// brings in: most have a foreground tile, and merging one under its
+// mask costs the 68000 two and a half times copying the background,
+// but a level repeats the same few hundred pairs. Direct-mapped on the
+// pair; an entry is the tile buffer's 16 rows of 8 bytes, exactly what
+// drawing the two in turn leaves there, so the pixels are the same.
+// Entries hold across maps, until a tile's graphics are loaded again or
+// rewritten (RF_ForgetComposites).
+#define RF_COMPOSITES 256
+static uint32_t rf_compositeKey[RF_COMPOSITES];
+static uint8_t rf_composite[RF_COMPOSITES][128];
+static bool rf_compositesReady;
+// A run's tiles are composited before any is drawn, so a slot one of
+// them uses must not be taken by another: each slot notes the run that
+// last used it, and a tile whose slot this run has already used is
+// composited into the run's scratch space instead.
+static uint16_t rf_compositeRun[RF_COMPOSITES];
+static uint16_t rf_runId;
+static uint8_t rf_compositeScratch[RF_BUFFER_WIDTH_TILES][128];
+
+void RF_ForgetComposites(void)
+{
+	rf_compositesReady = false;
+}
+
+// The composite of tiles back and fore (chunks bg and fg) for the ith
+// tile of the current run.
+static const void *RFL_Composite(int i, uint16_t back, uint16_t fore, const void *bg, const void *fg)
+{
+	uint32_t key = ((uint32_t)back << 16) | fore;
+	unsigned slot = (uint16_t)(back * 0x9E37u + fore * 0x79B9u) >> 8;
+	slot &= RF_COMPOSITES - 1;
+	if (rf_compositeKey[slot] != key)
+	{
+		if (rf_compositeRun[slot] == rf_runId)
+		{
+			VL_STDL_ComposeTile(rf_compositeScratch[i], bg, fg);
+			return rf_compositeScratch[i];
+		}
+		VL_STDL_ComposeTile(rf_composite[slot], bg, fg);
+		rf_compositeKey[slot] = key;
+	}
+	rf_compositeRun[slot] = rf_runId;
+	return rf_composite[slot];
+}
+
+// Brings n tiles of the map into the tile buffer, from map tile (mapX,
+// mapY) and buffer cell (bufX, bufY) on, a step of (dx, dy) apart: for
+// each, what RFL_NewRowHorz and RFL_NewRowVert do for a tile, with the
+// drawing done in one call. A row of 21 took about 26ms on an 8MHz
+// 68000 one call at a time, most of it calls and lookups.
+static void RFL_NewTiles(int mapX, int mapY, int bufX, int bufY, int dx, int dy, int n)
+{
+	const void *bg[RF_BUFFER_WIDTH_TILES], *fg[RF_BUFFER_WIDTH_TILES];
+	uint16_t backs[RF_BUFFER_WIDTH_TILES], fores[RF_BUFFER_WIDTH_TILES];
+
+	// The map tiles, straight from the planes when the run is on the
+	// map, which it is unless the view is at the very edge.
+	int lastX = mapX + (n - 1) * dx, lastY = mapY + (n - 1) * dy;
+	if (mapX >= 0 && mapY >= 0 && lastX < ca_mapWidth && lastY < ca_mapHeight)
+	{
+		uint32_t off = (uint32_t)((uint16_t)mapY * ca_mapWidth) + (uint16_t)mapX;
+		int step = dy ? ca_mapWidth : 1;
+		const uint16_t *p0 = CA_mapPlanes[0] + off, *p1 = CA_mapPlanes[1] + off;
+		for (int i = 0; i < n; ++i, p0 += step, p1 += step)
+		{
+			backs[i] = *p0;
+			fores[i] = *p1;
+		}
+	}
+	else
+	{
+		for (int i = 0; i < n; ++i)
+		{
+			backs[i] = CA_TileAtPos(mapX + i * dx, mapY + i * dy, 0);
+			fores[i] = CA_TileAtPos(mapX + i * dx, mapY + i * dy, 1);
+		}
+	}
+
+	// RFL_CheckForAnimTile does nothing for a tile with no animation on
+	// either plane, so only the others go to it (with any off the end of
+	// the tileinfo, so that it warns as it would have).
+	uint16_t nBack = ca_gfxInfoE.numTiles16, nFore = ca_gfxInfoE.numTiles16m;
+	const uint8_t *backAnim = ti_tileInfo + nBack;
+	const uint8_t *foreAnim = ti_tileInfo + nBack * 2 + nFore * 4;
+	// RFL_MarkBlockDirty(x, y, 1, -1) for each, stepping the offset: the
+	// cells are all in the buffer, and the offset is linear in them,
+	// wrapping at the buffer's size.
+	int pages = VL_GetNumBuffers();
+	int offset = RFL_DirtyOffset(bufX, bufY);
+	int offsetStep = dx + dy * RF_BUFFER_WIDTH_TILES;
+	bool cached = true;
+	for (int i = 0; i < n; ++i)
+	{
+		uint16_t back = backs[i], fore = fores[i];
+		if (back > nBack || backAnim[back] || fore > nFore || foreAnim[fore])
+			RFL_CheckForAnimTile(mapX + i * dx, mapY + i * dy);
+
+		for (int page = 0; page < pages; ++page)
+		{
+			if (!rf_dirtyBlocks[page][offset])
+				RFL_PushDirty(page, offset);
+			rf_dirtyBlocks[page][offset] = 1;
+		}
+		offset += offsetStep;
+		if (offset >= RF_BUFFER_SIZE)
+			offset -= RF_BUFFER_SIZE;
+
+		// A chunk not in the cache (an empty tile, say) sends the whole
+		// run the old way: caching one could move the others.
+		unsigned bc = (unsigned)(ca_gfxInfoE.offTiles16 + back);
+		unsigned fc = (unsigned)(ca_gfxInfoE.offTiles16m + fore);
+		bg[i] = bc < CA_MAX_GRAPH_CHUNKS ? ca_graphChunks[bc] : NULL;
+		fg[i] = (fore && fc < CA_MAX_GRAPH_CHUNKS) ? ca_graphChunks[fc] : NULL;
+		if (!bg[i] || (fore && !fg[i]))
+			cached = false;
+	}
+	if (cached)
+	{
+		if (!rf_compositesReady)
+		{
+			// No pair has key 0xFFFFFFFF: fore 0 is never composited.
+			memset(rf_compositeKey, 0xFF, sizeof(rf_compositeKey));
+			memset(rf_compositeRun, 0, sizeof(rf_compositeRun));
+			rf_runId = 0;
+			rf_compositesReady = true;
+		}
+		// Runs are numbered from 1: a slot noted 0 belongs to none. A
+		// slot last used 65,535 runs ago can look like this run's once
+		// the numbers wrap, which only sends a tile to scratch.
+		if (++rf_runId == 0)
+			rf_runId = 1;
+		for (int i = 0; i < n; ++i)
+		{
+			if (fg[i])
+			{
+				bg[i] = RFL_Composite(i, backs[i], fores[i], bg[i], fg[i]);
+				fg[i] = NULL;
+			}
+		}
+		VL_STDL_TileRun(rf_tileBuffer, bufX * 16, bufY * 16, dx * 16, dy * 16, bg, fg, n);
+		return;
+	}
+	for (int i = 0; i < n; ++i)
+	{
+		RF_RenderTile16(bufX + i * dx, bufY + i * dy, backs[i]);
+		RF_RenderTile16m(bufX + i * dx, bufY + i * dy, fores[i]);
+	}
+}
+#endif
+
 // Renders a new horizontal row.
 // dir: true = bottom, false = top
 void RFL_NewRowHorz(bool dir)
@@ -934,6 +1145,9 @@ void RFL_NewRowHorz(bool dir)
 	mapRow = RF_UnitToTile(rf_scrollYUnit) + bufferRow;
 	int xOffset = RF_UnitToTile(rf_scrollXUnit);
 
+#ifdef VL_STDL
+	RFL_NewTiles(xOffset, mapRow, 0, bufferRow, 1, 0, RF_BUFFER_WIDTH_TILES);
+#else
 	// Add tiles to onscreen animation list
 	for (int i = 0; i < RF_BUFFER_WIDTH_TILES; ++i)
 	{
@@ -942,6 +1156,7 @@ void RFL_NewRowHorz(bool dir)
 		RF_RenderTile16(i, bufferRow, CA_TileAtPos(xOffset + i, mapRow, 0));
 		RF_RenderTile16m(i, bufferRow, CA_TileAtPos(xOffset + i, mapRow, 1));
 	}
+#endif
 }
 
 // Renders a new vertical row.
@@ -961,6 +1176,9 @@ void RFL_NewRowVert(bool dir)
 	mapCol = RF_UnitToTile(rf_scrollXUnit) + bufferCol;
 	int yOffset = RF_UnitToTile(rf_scrollYUnit);
 
+#ifdef VL_STDL
+	RFL_NewTiles(mapCol, yOffset, bufferCol, 0, 0, 1, RF_BUFFER_HEIGHT_TILES);
+#else
 	// Check for animated tiles
 	for (int i = 0; i < RF_BUFFER_HEIGHT_TILES; ++i)
 	{
@@ -969,6 +1187,7 @@ void RFL_NewRowVert(bool dir)
 		RF_RenderTile16(bufferCol, i, CA_TileAtPos(mapCol, yOffset + i, 0));
 		RF_RenderTile16m(bufferCol, i, CA_TileAtPos(mapCol, yOffset + i, 1));
 	}
+#endif
 }
 
 void RF_RepositionLimit(int scrollXunit, int scrollYunit)
@@ -1108,6 +1327,10 @@ void RFL_CalcTics()
 		uint32_t new_time = SD_GetLastTimeCount();
 		while (new_time + (rf_demoTics * 2) > SD_GetTimeCount())
 		{
+#ifdef CK_STDL_PROFILE
+			if (rf_demoFree)
+				break;
+#endif
 			// As long as this takes no more than 10ms...
 			SD_WaitTick();
 		}
@@ -1176,7 +1399,9 @@ void RF_SmoothScroll(int scrollXdelta, int scrollYdelta)
 	if (scrollXTileDelta > 1 || scrollXTileDelta < -1 || scrollYTileDelta > 1 || scrollYTileDelta < -1)
 	{
 		// We redraw the whole thing if we move too much.
+		RF_PH(6);
 		RF_Reposition(rf_scrollXUnit, rf_scrollYUnit);
+		RF_PH(10);
 		return;
 	}
 
@@ -1230,6 +1455,7 @@ void RF_SmoothScroll(int scrollXdelta, int scrollYdelta)
 			RFL_RemoveAnimRow(RF_UnitToTile(rf_scrollYUnit) + RF_BUFFER_HEIGHT_TILES);
 		}
 	}
+	RF_PH(10);
 }
 
 void RF_PlaceEraser(int pxX, int pxY, int pxW, int pxH, int page)
@@ -1601,6 +1827,11 @@ void RFL_UpdateTiles()
 	int page = VL_GetActiveBuffer();
 	const uint8_t *dirty = rf_dirtyBlocks[page];
 	int n = rf_dirtyCount[page];
+#ifdef VL_STDL
+	// Gathered, and copied in one call.
+	uint8_t tx[RF_BUFFER_SIZE], ty[RF_BUFFER_SIZE];
+	int m = 0;
+#endif
 	for (int i = 0; i < n; ++i)
 	{
 		int offset = rf_dirtyList[page][i];
@@ -1611,9 +1842,18 @@ void RFL_UpdateTiles()
 #ifdef CK_STDL_PROFILE
 			rf_nTiles++;
 #endif
+#ifdef VL_STDL
+			tx[m] = (uint8_t)x;
+			ty[m] = (uint8_t)y;
+			++m;
+#else
 			VL_SurfaceToScreen(rf_tileBuffer, x * 16, y * 16, x * 16, y * 16, 16, 16);
+#endif
 		}
 	}
+#ifdef VL_STDL
+	VL_STDL_CopyTiles(rf_tileBuffer, vl_emuegavgaadapter.screen, tx, ty, m);
+#endif
 #endif
 }
 
@@ -1654,17 +1894,28 @@ void RF_Refresh()
 	VL_SetScrollCoords(RF_UnitToPixel(rf_scrollXUnit & 0xef), RF_UnitToPixel(rf_scrollYUnit & 0xff));
 	RF_PH(4);
 	VL_SwapOnNextPresent();
+#ifdef VL_STDL
+	VL_STDL_PaceFrame();
+#endif
 	VL_Present();
 	RF_PH(5);
 	RFL_CalcTics();
 	RF_PH(7);
 #ifdef CK_STDL_PROFILE
+	{
+		static uint32_t lastTiles;
+		VL_STDL_FrameNote(SD_GetSpriteSync(), (int)(rf_nTiles - lastTiles), rf_fph);
+		memset(rf_fph, 0, sizeof(rf_fph));
+		lastTiles = rf_nTiles;
+		if ((rf_phFrames & 63) == 63)
+			lastTiles = 0;
+	}
 	// After the last phase, so the log write is not charged to a phase.
 	if ((++rf_phFrames & 63) == 0)
 	{
-		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "RFMS(64): tiles %lu erasers %lu sprdraw %lu foretiles %lu anim %lu present %lu calctics %lu logic %lu | sound %lu in %lu calls | ntiles %lu fast %lu slow %lu\n",
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "RFMS(64): tiles %lu erasers %lu sprdraw %lu foretiles %lu anim %lu present %lu calctics %lu logic %lu scroll %lu | sound %lu in %lu calls | ntiles %lu fast %lu slow %lu\n",
 			(unsigned long)rf_ph[1], (unsigned long)rf_ph[2], (unsigned long)rf_ph[9], (unsigned long)rf_ph[8],
-			(unsigned long)rf_ph[0], (unsigned long)rf_ph[5], (unsigned long)rf_ph[7], (unsigned long)rf_ph[6],
+			(unsigned long)rf_ph[0], (unsigned long)rf_ph[5], (unsigned long)rf_ph[7], (unsigned long)rf_ph[6], (unsigned long)rf_ph[10],
 			(unsigned long)sd_stdl_serviceMs, (unsigned long)(sd_stdl_serviceCalls / 64),
 			(unsigned long)(rf_nTiles / 64),
 			(unsigned long)(vl_stdl_fast / 64), (unsigned long)(vl_stdl_slow / 64));
@@ -1686,7 +1937,7 @@ void RF_Refresh()
 		vl_stdl_fast = vl_stdl_slow = 0;
 		sd_stdl_serviceMs = sd_stdl_serviceCalls = 0;
 		rf_nTiles = 0;
-		for (int _i = 0; _i < 10; _i++) rf_ph[_i] = 0;
+		for (int _i = 0; _i < 11; _i++) rf_ph[_i] = 0;
 		rf_phLast = STDL_GetTicks();
 	}
 #endif
