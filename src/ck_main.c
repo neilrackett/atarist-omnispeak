@@ -29,6 +29,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "ck_def.h"
 #include "ck_game.h"
 #include "ck_play.h"
+#ifdef VL_STDL
+#include "id_vl_stdl.h"
+#endif
 #ifdef WITH_KEEN4
 #include "ck4_ep.h"
 #endif
@@ -239,7 +242,13 @@ void CK_DemoLoop()
 		case 0: // Terminator scroller and Title Screen
 			// If no pixel panning capability
 			// Then the terminator screen isn't shown
+#ifdef VL_STDL
+			// Nor where presenting cannot move by single pixels (a
+			// plain ST), as the scroller would advance in 16px jumps.
+			if (vl_noPan || !VL_STDL_SmoothScroll())
+#else
 			if (vl_noPan)
+#endif
 				CK_ShowTitleScreen();
 			else
 				CK_DrawTerminator();
@@ -250,7 +259,13 @@ void CK_DemoLoop()
 			break;
 		case 2:
 			// Star Wars story text
+#ifdef VL_STDL
+			// Not on an ST: the scroller scales each row a pixel at a
+			// time, a frame every few seconds at 8MHz, and only moves by
+			// what a frame's tics allow, so it would take hours.
+#else
 			CK_DrawStarWars();
+#endif
 			break;
 		case 3:
 			CK_PlayDemo(1);

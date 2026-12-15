@@ -1,6 +1,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include "id_in.h"
 #include "id_sd.h"
 #include "id_us.h"
@@ -59,6 +60,14 @@ void CK_PRINTF_FORMAT(2, 3) CK_Cross_LogMessage(CK_Log_Message_Class_T msgClass,
 	{
 		fputs(ck_cross_logPrefix[msgClass], ck_cross_logFile);
 		vfprintf(ck_cross_logFile, format, args);
+#ifdef CK_STDL_PROFILE
+		// The periodic profile lines stay buffered until the next
+		// ordinary message (level loads have several): a flush costs
+		// about 130ms on an 8MHz machine, which in the middle of play
+		// is a stall the measurements then see.
+		if (strncmp(format, "RFMS", 4) && strncmp(format, "PLAY", 4) && strncmp(format, "VARS", 4)
+			&& strncmp(format, "FPS", 3) && strncmp(format, "CADENCE", 7) && strncmp(format, "PAGEHASH", 8))
+#endif
 		fflush(ck_cross_logFile);
 	}
 #ifdef CK_DEBUG

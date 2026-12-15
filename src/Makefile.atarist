@@ -69,7 +69,7 @@ endif
 
 IDOBJECTS = ck_quit.o id_mm.o id_fs.o id_ca.o id_cfg.o id_in.o id_rf.o id_sd.o id_ti.o \
             id_us_1.o id_us_2.o id_us_textscreen.o id_vh.o id_vl.o id_str.o \
-            id_vl_stdl.o id_sd_stdl.o id_in_stdl.o
+            id_vl_stdl.o id_vl_stdl_s.o id_sd_stdl.o id_in_stdl.o
 CKOBJECTS = ck_act.o ck_inter.o ck_keen.o ck_obj.o ck_map.o ck_phys.o ck_game.o ck_play.o \
             ck_misc.o ck_main.o ck_text.o ck_cross.o
 CK4OBJECTS = ck4_map.o ck4_obj1.o ck4_obj2.o ck4_obj3.o ck4_misc.o
@@ -148,6 +148,10 @@ $(STDL_LIB): $(STDL_SRCS)
 
 $(OBJDIR)/%.o: %.c | $(OBJDIR)
 	$(CC) $(CFLAGS) -c -MMD -o $@ $<
+
+# Hand-written 68000 inner loops (preprocessed: .S).
+$(OBJDIR)/%.o: %.S | $(OBJDIR)
+	$(CC) -c -MMD -o $@ $<
 
 # The unstripped image stays in obj-atarist for mapping crash addresses
 # (STDL's tests/hatari/map-crash.sh).

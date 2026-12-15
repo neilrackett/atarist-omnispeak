@@ -24,6 +24,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "id_vl.h"
 #ifdef VL_STDL
 #include "id_vl_stdl.h"
+#include <stdl/stdl.h>
 #endif
 #include "ck_cross.h"
 #include "ck_def.h"
@@ -280,6 +281,23 @@ void ScrollTerminatorCredits(uint16_t elapsedTime, uint16_t xpixel)
 
 	int picX = (xpixel) + (160 - ck_currentTermPicWidth * 4);
 
+#ifdef VL_STDL
+	// Straight into planes 2 and 3, erasing on each page whatever of the
+	// last credit it showed: the generic path below trails a fixed 8px
+	// strip behind a credit, which is enough at the PC's 35 frames a
+	// second but not when a frame moves the screen further than that.
+	creditY1 = AdvanceTerminatorCredit(elapsedTime);
+	{
+		const uint8_t *planeA = (const uint8_t *)ck_currentTermPicSeg;
+		// picX again: the width above was the previous credit's when
+		// this call loaded the next one.
+		picX = xpixel + (160 - ck_currentTermPicWidth * 4);
+		VL_STDL_TermCredit(planeA, planeA + ck_currentTermPicWidth * ck_currentTermPicHeight,
+			ck_currentTermPicWidth, ck_currentTermPicHeight, picX, creditY1);
+	}
+	return;
+#endif
+
 	VL_SetMapMask(0xC);
 
 	creditY1 = AdvanceTerminatorCredit(elapsedTime);
@@ -377,6 +395,10 @@ void AnimateTerminator(void)
 	// variables of unknown type
 	int screenWidthInPx, maxTime, leftMarginBlackWords, cmdrWords, rightMarginBlackWords, offscreenCmdrPixels, nextRowDist;
 
+#ifdef CK_STDL_PROFILE
+	uint32_t termFrames = 0, termLastMs = 0, termTotalMs = 0, termMaxMs = 0, termSlow = 0;
+	uint32_t termVbl[8] = {0}, termPartMax[3] = {0};
+#endif
 	ck_introScreenWidth = ck_introKeen->width + 25 * 8;
 
 	finalCmdrPosFromScreenLeft = 120 - ck_introCommander->width;
@@ -400,8 +422,16 @@ void AnimateTerminator(void)
 		// Reposition the left edge of the screen in direct proportionality to time elapsed
 		xpixel = (ck_introScreenWidth * (maxTime - elapsedTime)) / maxTime;
 
+#ifdef CK_STDL_PROFILE
+		uint32_t tp0 = STDL_GetTicks();
+#endif
 		// Scroll the Credits graphics
 		ScrollTerminatorCredits(elapsedTime, xpixel);
+#ifdef CK_STDL_PROFILE
+		uint32_t tp1 = STDL_GetTicks();
+		if (tp1 - tp0 > termPartMax[0])
+			termPartMax[0] = tp1 - tp0;
+#endif
 
 		elapsedCmdrScrollDist = screenWidthInPx + (finalCmdrPosFromScreenRight * elapsedTime) / maxTime;
 		elapsedCmdrScrollDist += xpixel & 7;
@@ -453,6 +483,10 @@ void AnimateTerminator(void)
 		// Only draw to Plane 1 of EGA memory
 		VL_SetMapMask(2);
 
+#ifdef VL_STDL
+		VL_STDL_TermCommander(screenofs, leftMarginBlackWords * 2, (uint8_t *)bmpsrcseg + cmdrLeftDrawStart,
+			cmdrWords * 2, rightMarginBlackWords * 2, ck_introCommanderWidth);
+#else
 		// Omnispeak:
 		// Just draw the visible part of the COMMANDER surface atop the KEEN surface
 		int rowptr = 0;
@@ -467,22 +501,76 @@ void AnimateTerminator(void)
 				rowptr += ck_introCommanderWidth;
 			}
 		}
+#endif
 
+#ifdef CK_STDL_PROFILE
+		{
+			// Logged once at the end: a log write costs more than a frame.
+			uint32_t now = STDL_GetTicks();
+			if (termFrames++)
+			{
+				uint32_t d = now - termLastMs;
+				termTotalMs += d;
+				if (d > termMaxMs)
+					termMaxMs = d;
+				if (d > 45)
+					termSlow++;
+			}
+			termLastMs = now;
+		}
+#endif
+#ifdef CK_STDL_PROFILE
+		uint32_t tp2 = STDL_GetTicks();
+		if (tp2 - tp1 > termPartMax[1])
+			termPartMax[1] = tp2 - tp1;
+#endif
 		// Update the screen
+#ifdef VL_STDL
+		// A new picture every second VBL (25 a second at 50Hz), moved by
+		// the tics that really passed (see VL_STDL_PaceVBLs). Waiting
+		// before the present, not after, fixes its phase: the flip comes
+		// at the VBL after it, and a frame that took about a VBL to draw
+		// would otherwise land either side of one, 1 VBL then 3.
+		VL_STDL_PaceVBLs(2);
+#endif
 		VL_SwapOnNextPresent();
 		VL_Present();
+#ifdef CK_STDL_PROFILE
+		{
+			// Frames between presents, on the VBL counter (frclock).
+			static uint32_t lastVbl;
+			uint32_t vbl = *(volatile uint32_t *)0x466;
+			uint32_t dv = vbl - lastVbl;
+			if (termFrames > 1)
+				termVbl[dv < 7 ? dv : 7]++;
+			lastVbl = vbl;
+		}
+#endif
 
 		IN_PumpEvents();
 		// Delay
+#ifdef VL_STDL
+		// Paced above, before the present.
+		delaytime = SD_GetTimeCount();
+		SD_SetSpriteSync(delaytime - SD_GetLastTimeCount());
+#else
 		do
 		{
 			delaytime = SD_GetTimeCount();
 			SD_SetSpriteSync(delaytime - SD_GetLastTimeCount());
 			SD_WaitTick();
 		} while (SD_GetSpriteSync() < 2);
+#endif
 
 		SD_SetLastTimeCount(delaytime);
 
+#ifdef CK_STDL_PROFILE
+		{
+			uint32_t tp3 = STDL_GetTicks();
+			if (tp3 - tp2 > termPartMax[2])
+				termPartMax[2] = tp3 - tp2;
+		}
+#endif
 		// Stop drawing if key pressed
 		if (IN_CheckAck() /*IN_IsUserInput()*/ && IN_GetLastScan() == IN_SC_F1)
 			IN_SetLastScan(IN_SC_Space);
@@ -493,8 +581,22 @@ void AnimateTerminator(void)
 			IN_SetLastScan(IN_SC_Space);
 
 		if (IN_GetLastScan())
-			return;
+			break;
 	}
+#ifdef CK_STDL_PROFILE
+	if (termFrames > 1)
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "TERMINATOR: %lu frames, %lu.%lu ms/frame, longest %lu ms, %lu over 45 ms\n",
+			(unsigned long)termFrames, (unsigned long)(termTotalMs / (termFrames - 1)),
+			(unsigned long)(termTotalMs * 10 / (termFrames - 1) % 10), (unsigned long)termMaxMs,
+			(unsigned long)termSlow);
+	if (termFrames > 1)
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "TERMINATOR VBLs between presents: 0:%lu 1:%lu 2:%lu 3:%lu 4:%lu 5:%lu 6:%lu 7+:%lu\n", (unsigned long)
+			termVbl[0], termVbl[1], termVbl[2], termVbl[3], termVbl[4], termVbl[5], termVbl[6], termVbl[7]);
+	CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "TERMINATOR longest parts: credits %lu ms, commander %lu ms, present+pace %lu ms\n",
+		termPartMax[0], termPartMax[1], termPartMax[2]);
+#endif
+	if (IN_GetLastScan())
+		return;
 
 	word_499C7 = xpixel / 8;
 }
@@ -856,7 +958,15 @@ void CK_FizzleFade()
 	int i;
 
 	uint16_t columns1[320];
+#ifdef VL_STDL
+	// A step's x positions, two a row (VL_STDL_FizzleStep).
+	uint16_t stepXs[400];
+	int nStepXs;
+#endif
 	uint16_t rows1[200];
+#ifdef VL_STDL
+	uint32_t fizzleStart = 0;
+#endif
 
 	// Construct a multiplication table for multiples of
 	for (i = 0; i < 320; i++)
@@ -926,6 +1036,9 @@ void CK_FizzleFade()
 		if (var_12 >= 200)
 			var_12 = 199;
 
+#ifdef VL_STDL
+		nStepXs = 0;
+#endif
 		for (int16_t y = var_10; y <= var_12; y++)
 		{
 			// DOS:
@@ -964,6 +1077,13 @@ void CK_FizzleFade()
 				}
 #endif
 
+#ifdef VL_STDL
+				// Drawn a step at a time, into both pages at once
+				// (VL_STDL_FizzleStep, below): refreshing the other page
+				// by a library blit per pixel, and the whole page every
+				// step, made the fade several times its intended length.
+				stepXs[nStepXs++] = x;
+#else
 				// Now the SDL version...
 				// We use VL_ScreenRect here instead of VL_SurfaceToScreen() because
 				// the EGA backend requires VL_SurfaceToScreen()'s x coordinate be divisble by 8.
@@ -971,14 +1091,32 @@ void CK_FizzleFade()
 				VL_ScreenRect(x, y, 1, 1, pixelValue);
 				// Update the byte we modified if we're double-buffering.
 				VL_UpdateRect(x & ~7, y , 8, 1);
+#endif
 			}
 		}
 
+#ifdef VL_STDL
+		if (var_10 <= var_12)
+			VL_STDL_FizzleStep(titleBuffer, var_10, var_12, stepXs);
+		VL_STDL_FizzleShow(i == 0);
+#else
 		VL_FixRefreshBuffer();
 		VL_Present();
+#endif
 
 		// VL_WaitVBL(1);
+#ifdef VL_STDL
+		// A tic a step, as on the PC, but counted from the start: the
+		// tic clock here only moves at each VBL (by 1 or 2), so waiting
+		// a tic every step made each one a whole VBL and the fade 7-10s
+		// instead of 5. Wait only when ahead of the PC's pace.
+		if (i == 0)
+			fizzleStart = SD_GetTimeCount();
+		while ((int32_t)(SD_GetTimeCount() - fizzleStart) < i + 1)
+			SD_WaitTick();
+#else
 		VL_DelayTics(1);
+#endif
 
 		IN_PumpEvents();
 
@@ -1001,6 +1139,13 @@ void CK_FizzleFade()
 	}
 
 	// Title screen is now drawn, wait for a bit
+#ifdef VL_STDL
+	VL_STDL_FizzleShow(true);
+#endif
+#if defined(VL_STDL) && defined(CK_STDL_PROFILE)
+	CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "FIZZLE: 360 steps in %lu tics (the PC's pace: 360)\n",
+		(unsigned long)(SD_GetTimeCount() - fizzleStart));
+#endif
 
 	// Enable bitmask across all planes
 	// out(0x3CE, 0xFF08);
@@ -1112,6 +1257,14 @@ void CK_DrawTerminator(void)
 
 	// Set the terminator palette
 	VL_SetPaletteFromArray(CK_INTARRAY(ck_terminatorPalette1));
+
+#ifdef VL_STDL
+	// Load the credit pictures now rather than as each one is due:
+	// decompressing one mid-scroll stalled a frame for up to 300ms on
+	// an 8MHz machine, a visible jump in the scroll.
+	for (int i = 0; i < 4; i++)
+		CA_CacheGrChunk(CK_LookupChunk(terminator_pics[i]));
+#endif
 
 	// Do the terminator
 	ck_currentTermPicStartTime = ck_currentTerminatorCredit = 0;

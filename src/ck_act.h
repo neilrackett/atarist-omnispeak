@@ -70,6 +70,47 @@ typedef int16_t chunk_id_t;
 #define CK_STRINGARRAY(name) STRARRAY_ ## name
 #define CK_STRINGELEMENT(name, i) (CK_STRINGARRAY(name)[i])
 #define CK_FILENAME(name, def) STRINGS_ ## name
+#elif defined(__GNUC__) && !defined(CK_VARS_UNCACHED)
+// Each CK_INT/CK_ACTION/... site caches what its name resolved to, so
+// the hash-and-strcmp lookup runs once, not on every frame. A plain
+// 68000 spent about 9% of in-level time in those lookups (Hatari
+// profile, Keen 4 demos, 2026-12-15). str_generation changes whenever
+// any table gains an entry or is created, which invalidates every
+// cache; variables are only ever set that way. An unset integer keeps
+// its default unevaluated until it is used, so a default that depends
+// on run-time state (ck6_misc.c's -color) still comes out right.
+typedef struct CK_VAR_Cache
+{
+	// str_generation when filled; with the top bit set for a name that
+	// is not set, which then never matches the fast test below.
+	uint32_t gen;
+	intptr_t val;
+} CK_VAR_Cache;
+extern uint32_t str_generation;
+intptr_t CK_VAR_CachedInt(CK_VAR_Cache *c, const char *name, intptr_t def);
+intptr_t CK_VAR_CachedAction(CK_VAR_Cache *c, const char *name);
+intptr_t CK_VAR_CachedFunction(CK_VAR_Cache *c, const char *name);
+intptr_t CK_VAR_CachedIntArray(CK_VAR_Cache *c, const char *name);
+// The out-of-line slow paths keep each site to a compare and a load:
+// inlining the fill grew the program by 73KB.
+#define CK_VAR_CACHED(type, kind, name) ({ \
+	static CK_VAR_Cache ck_varCache_; \
+	(type)(ck_varCache_.gen == str_generation ? ck_varCache_.val : CK_VAR_Cached##kind(&ck_varCache_, #name)); })
+#define CK_INT(name, default) ({ \
+	static CK_VAR_Cache ck_varCache_; \
+	ck_varCache_.gen == str_generation ? ck_varCache_.val : CK_VAR_CachedInt(&ck_varCache_, #name, (intptr_t)(default)); })
+#define CK_CHUNKNUM(name) CK_INT(name, 0)
+#define CK_SOUNDNUM(name) CK_INT(name, 0)
+#define CK_ACTION(name) CK_VAR_CACHED(CK_action *, Action, name)
+#define CK_FUNCTION(name) CK_VAR_CACHED(CK_ACT_Function, Function, name)
+typedef const char *chunk_id_t;
+#define CK_CHUNKID(name) #name
+#define CK_LookupChunk(id) CK_VAR_GetInt(id, 0)
+#define CK_INTARRAY(name) CK_VAR_CACHED(intptr_t *, IntArray, name)
+#define CK_INTELEMENT(name, i) CK_VAR_GetIntArrayElement(#name, i)
+#define CK_STRINGARRAY(name) CK_VAR_GetStringArray(#name)
+#define CK_STRINGELEMENT(name, i) CK_VAR_GetStringArrayElement(#name, i)
+#define CK_FILENAME(name, def) CK_VAR_GetString(#name, FS_AdjustExtension(def))
 #else
 #define CK_INT(name, default) CK_VAR_GetInt(#name, default)
 #define CK_CHUNKNUM(name) CK_VAR_GetInt(#name, 0)
