@@ -7,9 +7,9 @@ Technical notes for anyone working on the port. The player's guide is
 
 Cross-compiles with `m68k-atari-mint-gcc` via
 [atarist-toolkit-docker](https://github.com/sidecartridge/atarist-toolkit-docker).
-STDL comes from the `stdl/` submodule (pinned at its `sideblaster`
-branch, to be v1.41.0, for MD/SideBlaster's OPL3; v1.14.0 brought the
-hardware-scroll module, the tone device and the OPL translator) and is
+STDL comes from the `stdl/` submodule (pinned at v1.42.0, which brought
+MD/SideBlaster's OPL3; v1.14.0 brought the hardware-scroll module, the
+tone device and the OPL translator) and is
 built into `stdl/libstdl.a` automatically:
 
 ```
