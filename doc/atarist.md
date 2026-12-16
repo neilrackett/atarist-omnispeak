@@ -7,8 +7,9 @@ Technical notes for anyone working on the port. The player's guide is
 
 Cross-compiles with `m68k-atari-mint-gcc` via
 [atarist-toolkit-docker](https://github.com/sidecartridge/atarist-toolkit-docker).
-STDL comes from the `stdl/` submodule (pinned at v1.39.0; v1.14.0 brought
-the hardware-scroll module, the tone device and the OPL translator) and is
+STDL comes from the `stdl/` submodule (pinned at its `sideblaster`
+branch, to be v1.41.0, for MD/SideBlaster's OPL3; v1.14.0 brought the
+hardware-scroll module, the tone device and the OPL translator) and is
 built into `stdl/libstdl.a` automatically:
 
 ```
@@ -76,7 +77,12 @@ measured.
   it keys the nine channels as notes in STDL's tone device, with each
   note's volume from the OPL carrier level, the PC speaker has a slot
   of its own, and STDL plays the three most recently keyed on the
-  YM2149's tone voices.
+  YM2149's tone voices. With MD/SideBlaster (a Multi-device cartridge
+  with an OPL3) on a machine with DMA sound, STDL sends the writes to
+  that chip instead, and the music is the AdLib's own, drums included,
+  through the DMA at 12,517 Hz. Each service tick calls
+  `STDL_OplDelay` with the tick's length first, so a VBL's burst is
+  played with the PC's spacing. The PC speaker stays on the YM.
 - Engine changes for the 68000: a table-driven Huffman decoder with a
   68000 assembly inner loop, batched graphics-chunk reads (one GEMDOS
   read per run of chunks), a hashed block index in the memory manager,
@@ -185,10 +191,12 @@ from the vertical blank, so it is charged to the frame. Turning it off
 
 ## Known limitations
 
-- Music and effects are a three-voice square-wave cover of the AdLib
-  score: the nine OPL channels and the PC speaker share the YM2149's
-  three tone voices by last-note priority (STDL's tone device), so
-  chords beyond three notes lose their oldest note.
+- Without MD/SideBlaster, music and effects are a three-voice
+  square-wave cover of the AdLib score: the nine OPL channels and the
+  PC speaker share the YM2149's three tone voices by last-note
+  priority (STDL's tone device), so chords beyond three notes lose
+  their oldest note. With it, the AdLib's FM is heard about 0.15 s
+  after the PC would have played it.
 - The border colour tricks of the DOS version are ignored (the ST
   border is always colour 0).
 - None of this has run on real hardware yet. The one part with a known
