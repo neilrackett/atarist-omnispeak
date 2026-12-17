@@ -148,8 +148,9 @@ not pace as a release build does.
   say which of its columns are solid (`RF_SetSpriteOpaque`), and
   erasers skip what such a sprite will cover.
 - `VL_STDL_PaceFrame` holds each frame back to a steady number of VBLs
-  and gives the game an even step to move by (`vl_frameVBLs` and
-  `vl_evenTics`, below).
+  (3 on an ST, an STE or a Mega STE and 2 on a TT or a Falcon, unless
+  `vl_frameVBLs` says otherwise) and gives the game an even step to
+  move by (`vl_evenTics`), both below.
 
 ## Performance
 
@@ -295,9 +296,25 @@ pacing's numbers moved it; `vl_frameVBLs = 2` or `3` settles it by
 hand. What is left is spread thin: outside the game's own logic, the
 profile's largest single functions are under a millisecond each.
 
-The attract loop's demos, the same build: an STE shows 3 VBLs for
+The attract loop's demos, paced automatically: an STE shows 3 VBLs for
 59-80% of frames and 2 for 10-28%, a Mega STE 2 for 91% (3 before,
 for its wait), a plain ST 4 for 77%.
+
+Unset, `vl_frameVBLs` is therefore a fixed pace, not the automatic one:
+3 VBLs on an ST, an STE or a Mega STE and 2 on a TT or a Falcon (by the
+`_MCH` cookie), with 0 for automatic. A steady 16.7 frames a second
+was preferred on an STE to 25 with changes of pace. In play at those
+defaults, frames on time:
+
+| Machine | Level 1 | Level 7 |
+| --- | --- | --- |
+| STE | 100% | 84% (12% a VBL late) |
+| Mega STE | | 100% |
+| Plain ST | 90% (10% a VBL late) | 38% (45% one VBL late, 17% more) |
+| TT, at 60 Hz | 99% | |
+
+A plain ST in its heaviest levels is the case this serves worst;
+`vl_frameVBLs = 4` or `0` is steadier there.
 
 The music replay costs real frame time on a slow machine: the sound
 service runs at 560 Hz while a track plays and 140 Hz when it does not,

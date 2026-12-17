@@ -93,8 +93,9 @@ void VL_STDL_PaceVBLs(int n);
 // then three moves the scroll and sprites by uneven steps for even
 // time, which is the jerkiness, and a 68000 at 8MHz takes from one to
 // three VBLs a frame. OMNISPK.CFG's vl_frameVBLs sets the number: 1
-// paces nothing, 2 to 6 hold every frame to that many, and 0, the
-// default, uses the fewest (up to 4) that the last couple of seconds'
+// paces nothing, 2 to 6 hold every frame to that many (unset, 3 on an
+// ST, an STE or a Mega STE and 2 on a TT or a Falcon), and 0 is
+// automatic, the fewest (up to 4) that the last couple of seconds'
 // frames fitted in: slower once several of them were late, faster once
 // all would have fitted, and warier of that each time it did not last.
 // minTics is the tics the game waits for before every frame whatever the

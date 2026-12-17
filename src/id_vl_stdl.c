@@ -2133,7 +2133,7 @@ static int vl_stdl_paceLateNowCfg = VL_STDL_PACE_LATE_NOW;
 #define VL_STDL_PACE_HOLD_MAX vl_stdl_paceHoldMaxCfg
 #define VL_STDL_PACE_SETTLE vl_stdl_paceSettleCfg
 #endif
-static int vl_stdl_paceCfg = -1;  // vl_frameVBLs: 0 automatic, n a fixed n
+static int vl_stdl_paceCfg = -1;  // vl_frameVBLs: 0 automatic, n a fixed n (unset: 3 on an ST, STE or Mega STE, else 2)
 static int vl_stdl_paceEven = 1;  // vl_evenTics
 static int vl_stdl_paceN = 2;     // automatic: VBLs a frame is shown for now
 static int vl_stdl_paceFrames;    // automatic: frames of this window so far,
@@ -2173,9 +2173,15 @@ void VL_STDL_PaceFrame(int minTics, bool demo)
 	volatile uint32_t *frclock = (volatile uint32_t *)0x466;
 	if (vl_stdl_paceCfg < 0)
 	{
-		vl_stdl_paceCfg = CFG_GetConfigInt("vl_frameVBLs", 0);
+		// Unset, a fixed pace: 3 VBLs on an ST, an STE or a Mega STE,
+		// which an 8MHz STE holds for every frame of a level where
+		// automatic pacing changed between 2 and 3 once or twice a
+		// minute, and 2 on a TT or a Falcon, which have the time.
+		const STDL_MachineInfo *mi = STDL_GetMachineInfo();
+		int unset = (mi && mi->mch_cookie >= 0x00020000UL) ? 2 : 3;
+		vl_stdl_paceCfg = CFG_GetConfigInt("vl_frameVBLs", unset);
 		if (vl_stdl_paceCfg < 0 || vl_stdl_paceCfg > VL_STDL_PACE_FIXED_MAX)
-			vl_stdl_paceCfg = 0;
+			vl_stdl_paceCfg = unset;
 		vl_stdl_paceEven = CFG_GetConfigInt("vl_evenTics", 1);
 #ifdef CK_STDL_PROFILE
 		vl_stdl_paceLateCfg = CFG_GetConfigInt("vl_paceLate", vl_stdl_paceLateCfg);
