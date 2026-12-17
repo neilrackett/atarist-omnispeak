@@ -828,6 +828,15 @@ int main(int argc, char *argv[])
 
 	}
 
+#ifdef CK_STDL_PROFILE
+	// Profiling: OMNISPK.CFG's ck_startLevel starts straight in a level,
+	// as /TEDLEVEL does, for a harness that cannot pass arguments.
+	if (CFG_GetConfigInt("ck_startLevel", 0) > 0)
+	{
+		us_tedLevel = true;
+		us_tedLevelNumber = CFG_GetConfigInt("ck_startLevel", 0);
+	}
+#endif
 	if (us_noWait || us_tedLevel || CFG_GetConfigBool("debugActive", false))
 		ck_debugActive = true;
 

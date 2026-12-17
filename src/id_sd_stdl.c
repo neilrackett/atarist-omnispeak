@@ -58,11 +58,16 @@ SPDX-License-Identifier: GPL-2.0-or-later
 #define SD_STDL_SPEAKER_VOLUME 12
 
 void SDL_t0Service(void);
+int SDL_t0ServiceIdle(int n);
 
 #ifdef CK_STDL_PROFILE
 // Time spent in the sound service, which runs from the vertical blank
 // and is therefore stolen from whichever phase happens to be running.
 uint32_t sd_stdl_serviceMs, sd_stdl_serviceCalls;
+// VBLs in which the Shifter had begun fetching the picture by the time
+// the service was done (its video counter had left the base), of all
+// VBLs: a VBL callback queued after this one runs that late.
+uint32_t sd_stdl_lateVbls, sd_stdl_vbls;
 #endif
 
 // The PC speaker: one tone slot above the nine STDL_Opl uses.
@@ -91,21 +96,51 @@ static void SD_STDL_VBL(void)
 #ifdef CK_STDL_PROFILE
 	uint32_t svc0 = STDL_GetTicks();
 #endif
-	int burst = 0;
-	while (sd_stdl_acc >= 200 && burst < SD_STDL_MAX_BURST)
+	// The ticks that have come due: eleven a blank with music playing.
+	int ticks = 0;
+	uint32_t acc = sd_stdl_acc;
+	while (acc >= 200 && ticks < SD_STDL_MAX_BURST)
 	{
+		acc -= 200;
+		ticks++;
+	}
+	if (acc >= 200)
+		acc = 0; // a long stall: don't replay it
+	sd_stdl_acc = acc;
+	// Most of them only count. Through the YM nothing is heard of a tick
+	// but its register writes, so the idle ones are taken in one go
+	// (SDL_t0ServiceIdle). An OPL on the cartridge port is sent each
+	// tick's delay, which spaces its writes as the PC's timer did, so
+	// there every tick is served on its own.
+	bool fm = STDL_OplIsFM();
+#if defined(CK_STDL_PROFILE) && CK_STDL_PROFILE == 4
+	fm = true; // a test build: every tick on its own, to compare the music with
+#endif
+	while (ticks)
+	{
+		if (!fm)
+		{
+			ticks -= SDL_t0ServiceIdle(ticks);
+			if (!ticks)
+				break;
+		}
 #ifdef CK_STDL_PROFILE
 		sd_stdl_serviceCalls++;
 #endif
-		sd_stdl_acc -= 200;
 		STDL_OplDelay(sd_stdl_tickUs);
 		SDL_t0Service();
-		burst++;
+		ticks--;
 	}
-	if (sd_stdl_acc >= 200)
-		sd_stdl_acc = 0; // a long stall: don't replay it
 #ifdef CK_STDL_PROFILE
 	sd_stdl_serviceMs += STDL_GetTicks() - svc0;
+	{
+		volatile uint8_t *v = (volatile uint8_t *)0xFFFF8201UL;
+		uint32_t base = ((uint32_t)v[0] << 16) | ((uint32_t)v[2] << 8) | v[12];
+		uint32_t vc = ((uint32_t)v[4] << 16) | ((uint32_t)v[6] << 8) | v[8];
+		sd_stdl_vbls++;
+		if (vc != base)
+			sd_stdl_lateVbls++;
+	}
 #endif
 }
 
@@ -163,10 +198,39 @@ static void SD_STDL_Startup(void)
 	sd_stdl_up = true;
 }
 
+// The sound service takes a few milliseconds of some vertical blanks,
+// and TOS runs its VBL queue in slot order. STDL's hardware scrolling
+// sets the Shifter's scroll registers from a slot of its own, which it
+// takes at the first scrolled frame, long after the sound's: behind a
+// long service it finds the picture already being fetched, shows a
+// frame a blank late and may show its top lines with the old scroll.
+// So once that slot is taken, the service moves behind it: out of its
+// slot, a callback that does nothing into the slot it left, and back in
+// at the next free one. The ticks of the moment in between are kept
+// (sd_stdl_acc) and played at the next blank.
+static bool sd_stdl_requeued;
+
+static void SD_STDL_Placeholder(void)
+{
+}
+
+void SD_STDL_RequeueVBL(void)
+{
+	if (!sd_stdl_up || sd_stdl_requeued)
+		return;
+	sd_stdl_requeued = true;
+	STDL_RemoveVBL(SD_STDL_VBL);
+	STDL_AddVBL(SD_STDL_Placeholder);
+	if (STDL_AddVBL(SD_STDL_VBL) < 0)
+		CK_Cross_LogMessage(CK_LOG_MSG_ERROR, "SD_STDL_RequeueVBL: %s\n", STDL_GetError());
+}
+
 static void SD_STDL_Shutdown(void)
 {
 	if (!sd_stdl_up)
 		return;
+	STDL_RemoveVBL(SD_STDL_Placeholder);
+	sd_stdl_requeued = false;
 	STDL_RemoveVBL(SD_STDL_VBL);
 	STDL_OplReset();
 	STDL_ToneOff(SD_STDL_SPEAKER_SLOT);

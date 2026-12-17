@@ -133,22 +133,25 @@ static bool IN_STDL_JoyPresent(int joystick)
 	return in_stdl_joyEnabled && joystick == 0;
 }
 
+// The joystick as last read. The game asks for it four times a frame
+// (its controls, then three buttons one by one), and a reading is a
+// dozen library calls, so one is kept for the vertical blank it was
+// taken in: at most 20ms old, and always fresh for a loop that waits
+// on a button.
+static uint32_t in_stdl_joyVbl = 0xFFFFFFFFUL;
+static int in_stdl_joyX, in_stdl_joyY;
+static uint16_t in_stdl_joyButtons;
+
+static void IN_STDL_JoyRead(void);
+
 static void IN_STDL_JoyGetAbs(int joystick, int *x, int *y)
 {
-	int vx = 0, vy = 0;
 	(void)joystick;
-	if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_LEFT))
-		vx = -1000;
-	else if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_RIGHT))
-		vx = 1000;
-	if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_UP))
-		vy = -1000;
-	else if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_DOWN))
-		vy = 1000;
+	IN_STDL_JoyRead();
 	if (x)
-		*x = vx;
+		*x = in_stdl_joyX;
 	if (y)
-		*y = vy;
+		*y = in_stdl_joyY;
 }
 
 // Button numbering, matching Keen's default joystick configuration
@@ -164,14 +167,37 @@ static const char *in_stdl_buttonNames[] = {
 
 #define IN_STDL_NUM_BUTTONS ((int)(sizeof(in_stdl_buttonInputs) / sizeof(in_stdl_buttonInputs[0])))
 
+static void IN_STDL_JoyRead(void)
+{
+	uint32_t vbl = *(volatile uint32_t *)0x466; // _frclock (we run in supervisor mode)
+	if (vbl == in_stdl_joyVbl)
+		return;
+	in_stdl_joyVbl = vbl;
+	int vx = 0, vy = 0;
+	if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_LEFT))
+		vx = -1000;
+	else if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_RIGHT))
+		vx = 1000;
+	if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_UP))
+		vy = -1000;
+	else if (STDL_JoystickInputHeld(0, STDL_JOYSTICK_DOWN))
+		vy = 1000;
+	in_stdl_joyX = vx;
+	in_stdl_joyY = vy;
+	// Only fire is on an ST joystick: the rest are a pad's.
+	uint16_t mask = STDL_JoystickInputHeld(0, in_stdl_buttonInputs[0]) ? 1 : 0;
+	if (STDL_HasPad(0))
+		for (int i = 1; i < IN_STDL_NUM_BUTTONS; ++i)
+			if (STDL_JoystickInputHeld(0, in_stdl_buttonInputs[i]))
+				mask |= (uint16_t)(1 << i);
+	in_stdl_joyButtons = mask;
+}
+
 static uint16_t IN_STDL_JoyGetButtons(int joystick)
 {
-	uint16_t mask = 0;
 	(void)joystick;
-	for (int i = 0; i < IN_STDL_NUM_BUTTONS; ++i)
-		if (STDL_JoystickInputHeld(0, in_stdl_buttonInputs[i]))
-			mask |= (uint16_t)(1 << i);
-	return mask;
+	IN_STDL_JoyRead();
+	return in_stdl_joyButtons;
 }
 
 static const char *IN_STDL_JoyGetName(int joystick)

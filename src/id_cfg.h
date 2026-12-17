@@ -44,6 +44,18 @@ const char *CFG_GetConfigString(const char *name, const char *defValue);
 bool CFG_GetConfigBool(const char *name, bool defValue);
 int CFG_GetConfigEnum(const char *name, const char **strings, int defValue);
 
+// For a variable read every frame: a look-up by name is a hash and a
+// string compare, 300 cycles and more of a 68000's time, and Keen's
+// joystick mapping alone made seven a frame. The cache remembers where
+// the variable is (not its value, which may be set at any time) for as
+// long as no string table has gained an entry.
+typedef struct CFG_Cache
+{
+	unsigned long generation;
+	CFG_Variable *var;
+} CFG_Cache;
+int CFG_GetCachedInt(CFG_Cache *cache, const char *name, int defValue);
+
 void CFG_SetConfigInt(const char *name, int value);
 void CFG_SetConfigString(const char *name, const char *value);
 void CFG_SetConfigBool(const char *name, bool value);

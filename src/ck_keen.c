@@ -1124,7 +1124,9 @@ void CK_KeenJumpThink(CK_object *obj)
 
 		// K1n9_Duk3's fix for 70Hz ledge grabbing.
 		// See: https://pckf.com/viewtopic.php?p=108855#p108855
-		if (CFG_GetConfigBool("ck_fix70HzLedgeGrabbing", CK_NEW_FEATURE_DEFAULT))
+		// (Asked every frame of a jump: the variable is remembered.)
+		static CFG_Cache ledgeFix;
+		if (CFG_GetCachedInt(&ledgeFix, "ck_fix70HzLedgeGrabbing", CK_NEW_FEATURE_DEFAULT))
 		{
 			// Keen can only grab edges reliably if the hiteast / hitwest values are
 			// set correctly, which requires the object to move by at least 1 unit

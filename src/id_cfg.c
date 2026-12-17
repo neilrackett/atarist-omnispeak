@@ -40,6 +40,18 @@ int CFG_GetConfigInt(const char *name, int defValue)
 	return var->int_value;
 }
 
+extern uint32_t str_generation;
+
+int CFG_GetCachedInt(CFG_Cache *cache, const char *name, int defValue)
+{
+	if (cache->generation != str_generation)
+	{
+		cache->var = (CFG_Variable *)STR_LookupEntry(cfg_configEntries, name);
+		cache->generation = str_generation;
+	}
+	return cache->var ? cache->var->int_value : defValue;
+}
+
 const char *CFG_GetConfigString(const char *name, const char *defValue)
 {
 	CFG_Variable *var = (CFG_Variable *)STR_LookupEntry(cfg_configEntries, name);

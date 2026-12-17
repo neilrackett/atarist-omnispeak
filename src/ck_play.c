@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 //#inclucd "id_heads.h"
 #include "ck_play.h"
 #include "id_ca.h"
+#include "id_cfg.h"
 #include "id_fs.h"
 #include "id_in.h"
 #include "id_rf.h"
@@ -1361,6 +1362,50 @@ void CK_CheckKeys()
 void CK_HandleInput()
 {
 	IN_ReadControls(0, &ck_inputFrame);
+
+#ifdef CK_STDL_PROFILE
+	// Profiling: with OMNISPK.CFG's ck_autoPlay set, Keen runs and jumps
+	// through the level by himself, unkillable, turning round where he
+	// makes no headway: sustained scrolling at the game's real pace, which
+	// a demo (three tics a frame whatever the time) does not have.
+	{
+		static int autoPlay = -1;
+		if (autoPlay < 0)
+			autoPlay = CFG_GetConfigInt("ck_autoPlay", 0);
+		// ck_scoreBox = 0: without the score box, to see what it costs.
+		if (autoPlay && !CFG_GetConfigInt("ck_scoreBox", 1) && ck_scoreBoxEnabled)
+		{
+			ck_scoreBoxEnabled = false;
+			if (ck_scoreBoxObj && ck_scoreBoxObj->sde)
+				RF_RemoveSpriteDraw(&ck_scoreBoxObj->sde);
+		}
+		if (autoPlay && IN_DemoGetMode() == IN_Demo_Off && ck_keenObj)
+		{
+			static int dir = 1, frames;
+			static long lastX;
+			ck_godMode = true;
+			if ((++frames & 63) == 0)
+			{
+				long dx = (long)ck_keenObj->posX - lastX;
+				if (dx < 512 && dx > -512)
+					dir = -dir;
+				lastX = ck_keenObj->posX;
+			}
+			// Walking off either side ends the level.
+			if ((long)ck_keenObj->posX < (long)rf_scrollXMinUnit + RF_TileToUnit(4))
+				dir = 1;
+			else if ((long)ck_keenObj->posX > (long)rf_scrollXMaxUnit + RF_TileToUnit(RF_SCREEN_WIDTH_TILES - 4))
+				dir = -1;
+			ck_inputFrame.jump = (frames % 30) < 12;
+			ck_inputFrame.pogo = false;
+			ck_inputFrame.button2 = false;
+			ck_inputFrame.button3 = false;
+			ck_inputFrame.xDirection = dir > 0 ? IN_motion_Right : IN_motion_Left;
+			ck_inputFrame.yDirection = IN_motion_None;
+			ck_inputFrame.dir = dir > 0 ? IN_dir_East : IN_dir_West;
+		}
+	}
+#endif
 
 	if (ck_inputFrame.yDirection != -1)
 		ck_keenState.keenSliding = false;

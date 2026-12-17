@@ -36,6 +36,9 @@ typedef struct RF_SpriteDrawEntry
 	int shift;
 	struct RF_SpriteDrawEntry **prevNextPtr; // Pointer to the previous entry's 'next' pointer.
 	struct RF_SpriteDrawEntry *next;
+	// The columns of it, in pixels from x, that are opaque in every row
+	// (RF_SetSpriteOpaque); none where opaqueW is 0.
+	int opaqueX, opaqueW;
 } RF_SpriteDrawEntry;
 
 // Width/Height of the screen buffers in-game.
@@ -99,6 +102,15 @@ void RF_Reposition(int scrollXunit, int scrollYunit);
 void RF_SmoothScroll(int scrollXdelta, int scrollYdelta);
 void RF_RemoveSpriteDraw(RF_SpriteDrawEntry **drawEntry);
 void RF_AddSpriteDraw(RF_SpriteDrawEntry **drawEntry, int unitX, int unitY, int chunk, bool allWhite, int zLayer);
+// Says that a sprite just placed with RF_AddSpriteDraw, on the topmost
+// layer, is a solid block: w columns of pixels from the x-th of its
+// (unshifted) art, opaque in every row. Nothing under such a block is
+// seen, so nothing under it is restored when a sprite there moves, the
+// block included: the score box follows the scroll, so it moves in the
+// buffer on every frame of one, and restoring all that was under it only
+// to draw it again a few pixels along was a tenth of an 8MHz frame.
+// One sprite at a time, and until it is next placed or removed.
+void RF_SetSpriteOpaque(RF_SpriteDrawEntry *drawEntry, int x, int w);
 void RF_RemoveSpriteDrawUsing16BitOffset(int16_t *drawEntryOffset);
 void RF_AddSpriteDrawUsing16BitOffset(int16_t *drawEntryOffset, int unitX, int unitY, int chunk, bool allWhite, int zLayer);
 void RF_Refresh();

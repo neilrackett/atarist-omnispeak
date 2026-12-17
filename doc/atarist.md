@@ -46,7 +46,29 @@ RAM has test builds of its own:
 the console. `EXTRA_CFLAGS=-DCK_STDL_PROFILE` adds a frame-rate,
 blit-count, game-clock and per-phase timing trace to the log, and
 start-up and level-load timing, which is how the figures below were
-measured.
+measured. It also logs a hash of each 64th page shown (`PAGEHASH`), so
+a drawing change can be checked against the build before it, counts
+pages that were drawn on or moved while shown (`GLITCH`, all zero in a
+sound build), and reads more of `OMNISPK.CFG`:
+
+- `rf_demoFree = 1` plays demos without their wait of three tics a
+  frame.
+- `ck_startLevel = N` starts in level N, and `ck_autoPlay = 1` plays it
+  by itself (invulnerable, running, jumping and shooting), which is how
+  play was measured: demos have a fixed step and no score box, and hide
+  what both cost.
+- `ck_scoreBox = 0` plays without the score box.
+- `vl_paceLate`, `vl_paceLateNow`, `vl_paceHoldMax` and `vl_paceSettle`
+  set the automatic pacing's numbers (below).
+
+`-DCK_STDL_PROFILE=2` builds the C twins of the 68000 assembly, `=3`
+gives the screen pages two tile rows of scroll slack, so that they are
+copied back all the time, and `=4` serves every sound tick on its own,
+to compare the music with (`MUSH` lines hash the music's register
+writes). A profile build's log writes take 130-290 ms every 64 frames;
+the pacer leaves those frames out of what it decides from, as counted
+they kept automatic pacing at its slower paces and a profile build did
+not pace as a release build does.
 
 ## How it works
 
@@ -57,6 +79,15 @@ measured.
   All drawing is planar; 16x16 tiles, bitmaps and sprites are converted
   to ST interleaved planar format once when the cache manager expands
   them (`src/id_vl_stdl.h`), so the hot blits are word operations.
+- The pages and the tile buffer drift through spare memory either side
+  of them (16K to 64K a side, from what is free), and a page that runs
+  out is copied back, 30 ms of an 8MHz 68000. A level's start places
+  them where its travel fits best (`VL_STDL_PlaceForScroll`), so most
+  levels never copy, and a page is only ever moved while it is the one
+  being drawn on (`VL_STDL_BeginDraw`): the page on show has a margin
+  of two tiles to run into until then. Both pages used to be moved
+  together, the one on show included, and it was seen half moved, its
+  top and bottom apart, until the next flip.
 - A machine without the STE's scroll registers (a plain ST, a TT, a
   Falcon) draws into a single page that is never shown, and present
   copies its window into STDL's own screen pages and flips, as the SDL
@@ -83,6 +114,13 @@ measured.
   through the DMA at 12,517 Hz. Each service tick calls
   `STDL_OplDelay` with the tick's length first, so a VBL's burst is
   played with the PC's spacing. The PC speaker stays on the YM.
+  Through the YM a tick's delay is not heard, so there the ticks on
+  which nothing is due (no music event, no effect step) are counted in
+  one call, `SDL_t0ServiceIdle`: 1.6 service calls a VBL where there
+  were 11.2, for the same register writes. The callback is queued again
+  behind STDL's scroll slot once that exists (`SD_STDL_RequeueVBL`):
+  ahead of it, a long burst let the display start its frame before the
+  scroll registers were written, and the flip waited a VBL more.
 - Engine changes for the 68000: a table-driven Huffman decoder with a
   68000 assembly inner loop, batched graphics-chunk reads (one GEMDOS
   read per run of chunks), a hashed block index in the memory manager,
@@ -101,8 +139,17 @@ measured.
   two and a half times the copy. The tileinfo lookups and the sprite
   table lookup are inline, and the play loop's collision pass first
   finds whether any pair touches at all, which most frames none does.
-- `VL_STDL_PaceFrame` holds each frame of play back to a steady number
-  of VBLs (`vl_frameVBLs`, below).
+- The score box is a sprite whose numbers are drawn into its art. A
+  changed number used to remake all its pre-shifted copies at once;
+  now only the copy in use is remade, and only the rows of the number
+  that changed (`ck_map.c`). Its middle is solid, and it lies over the
+  scrolling picture every frame, so the eraser under it restored a
+  block of background only for the box to cover it again: a sprite can
+  say which of its columns are solid (`RF_SetSpriteOpaque`), and
+  erasers skip what such a sprite will cover.
+- `VL_STDL_PaceFrame` holds each frame back to a steady number of VBLs
+  and gives the game an even step to move by (`vl_frameVBLs` and
+  `vl_evenTics`, below).
 
 ## Performance
 
@@ -179,10 +226,78 @@ against 50 Hz VBLs still makes 3-VBL frames advance 4 or 5 tics, by
 unpaced, with frames whose time differs from the last falling from 61%
 to 33%.
 
-A third page would not help: a frame waited about 0.27 ms on average
-for the previous flip, so the CPU was never held up by the display.
+A third page would not help: unpaced, a frame waited about 0.27 ms on
+average for the previous flip, so the CPU was never held up by the
+display. Paced, a frame waits 5-6 ms for it, but only when its logic is
+done before the last frame's flip has landed, which is time the pace
+would have had it wait at the frame's end anyway: a frame that runs
+long starts the next one late and its logic then fills that gap.
 Triple buffering helps a machine whose frames finish faster than the
 flips; on an 8MHz 68000 the frames are the slow part.
+
+### Play on an 8MHz STE (December 2026)
+
+With that pacing, play on an 8MHz STE was still jerky, more than the
+demos, and showed a horizontal split now and then. Measured in play
+(`ck_autoPlay`), which the demos had hidden:
+
+- **The split** was the page on show being copied back (above): 36
+  such presents in one run, none since, over 77,000 frames of the
+  attract loop and with the slack cut to two tile rows (149 copy-backs
+  in one level, none seen).
+- **Flips a VBL late**, 56 in that run, from the sound burst running
+  ahead of STDL's scroll slot: none since the callback is queued behind
+  it.
+- **The game's step** was the tics its 70 Hz clock had counted, which
+  at 3 VBLs a frame is 4, 4, 4, 4, 5: a scroll that jolts every fifth
+  frame. A paced frame now moves by the whole number of tics nearest
+  its pace's time (`VL_STDL_PaceTics`: 3 tics at 2 VBLs, 4 at 3, 6 at
+  4, at 50 Hz), so the game runs 7% fast at 2 or 4 VBLs and 5% slow at
+  3; `vl_evenTics = 0` gives the clock's count back. Only a pace within
+  8% of a whole number of tics has such a step, so a 60 Hz display has
+  none at 2 or 3 VBLs. A demo's step is its own three tics, and at a
+  pace that takes at least that long the pacer is its wait: the demo's
+  own (42.9 ms) can never fit 2 VBLs, and kept a Mega STE's demos at 3.
+- **The frame** in play gave 5-6 ms to the score box, and 3.7 between
+  them to the sound service's calls and to configuration and joystick
+  reads made every frame (`CFG_GetCachedInt`, `IN_STDL_JoyRead`): logic
+  went from 15.8 to 12.1 ms, the score box to about 3.9.
+- **Automatic pacing** followed single frames: one late frame slowed
+  it, 40 good ones sped it up, and it changed pace every second or two
+  wherever the work was near a whole number of VBLs. It now decides
+  over windows of 32 frames: slower once 8 frames of a window are late,
+  or 4 in each of two running; faster after a window in which every
+  frame but one would have fitted, and after twice as many each time
+  the faster pace then failed within 16 windows (up to 16). It goes to
+  4 VBLs, where it stopped at 3 with every sixth frame late.
+
+What that comes to, in play (frames shown for the given VBLs; the rest
+are late frames and changes of pace):
+
+| Machine, level | `vl_frameVBLs = 0` | pace changes a minute | fixed |
+| --- | --- | --- | --- |
+| STE, level 1 | 2 for 29-87%, else 3 (two runs) | 1.0-1.7 | 2: 96-98% on time; 3: 100% |
+| STE, level 11 | 3 for 91%, 2 for 7% | 0.8 | 2: 92% on time |
+| STE, level 7 | 4 for 84-88%, 3 for 5-9% | 0.8-1.4 | 3: 85% on time |
+| Mega STE, level 1 | 2 for 99% | 0 | |
+| Mega STE, level 7 | 2 for 77-79%, 3 for 15-17% | 5 | 2: 93% on time |
+| Plain ST, level 1 | 4 for 92-94% | 0.3-0.7 | |
+
+So an 8MHz STE is not a Mega STE yet: its frames in level 1 are about
+34 ms of work on average (logic 13, sprites and their erasers 13,
+tiles 4, tile animation 2, scrolled-in tiles 2), and more when a row
+or column scrolls in, against the 40 ms that 2 VBLs allow, where a
+Mega STE's are about 21. It holds 25 frames a second in a quiet level with a late
+frame every second or two, and 16.7 steadily in most others. Which of
+the two a level near the line gets depends on where in it the player
+is, and two runs of the same level differ more than any of the
+pacing's numbers moved it; `vl_frameVBLs = 2` or `3` settles it by
+hand. What is left is spread thin: outside the game's own logic, the
+profile's largest single functions are under a millisecond each.
+
+The attract loop's demos, the same build: an STE shows 3 VBLs for
+59-80% of frames and 2 for 10-28%, a Mega STE 2 for 91% (3 before,
+for its wait), a plain ST 4 for 77%.
 
 The music replay costs real frame time on a slow machine: the sound
 service runs at 560 Hz while a track plays and 140 Hz when it does not,

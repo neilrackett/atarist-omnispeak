@@ -39,6 +39,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 #include "id_vl_stdl.h"
 #include "id_sd.h"
 #include "id_cfg.h"
+#include "id_in.h"
 #include "ck_cross.h"
 
 #include <stdlib.h>
@@ -55,8 +56,23 @@ long _stksize = 64 * 1024;
 // Each front-buffer page gets this much slack either side of its pixels,
 // so that scrolling can move the page's base pointer instead of the
 // page. When the pointer runs off one end the page is copied back to the
-// other (once per 32K of travel, about twelve tile rows).
-#define VL_STDL_SLACK 16384
+// other, which takes an 8MHz 68000 about 30ms a page, so there should be
+// as few of those as memory allows: 16K a side is twelve tile rows of
+// travel in all, 64K is 48, and Keen 4's levels are up to 100 rows tall.
+// VL_STDL_PlaceForScroll puts a page where the level's travel fits best.
+#define VL_STDL_SLACK_MIN 16384L
+#define VL_STDL_SLACK_MAX 65536L
+// Free memory, in K, at the first surface that the game needs with the
+// smallest slack. It wants 2,400K at its start (CK_STDL_MIN_FREE_K), and
+// has taken some 660K by the first surface; what is free beyond this is
+// shared out as slack (three surfaces, two sides each), up to the most.
+// A 4MB machine has 2,620K at that point and gets the most.
+#define VL_STDL_SLACK_FREE_K 1800
+static long vl_stdl_slack;
+#define VL_STDL_SLACK vl_stdl_slack
+// A screen page on show cannot be moved, so it may run this far past its
+// travel until it is the page drawn on: two tiles' scroll.
+#define VL_STDL_MARGIN (2 * (16 * 168 + 8))
 
 typedef struct VL_STDL_Surface
 {
@@ -75,6 +91,15 @@ typedef struct VL_STDL_Surface
 	// malloc, so it goes back with Mfree.
 	bool stRam[2];
 	uint8_t *lo[2];
+	// Bytes at each end of the travel that this surface does not use, so
+	// that it runs out, and is copied back, on another frame than the
+	// screen pages are.
+	long inset;
+	// A screen page is placed (VL_STDL_PlaceForScroll) when it is next
+	// drawn on, not when asked: until then it may be on show, or hold
+	// something drawn straight to it. placeAt is where, from lo.
+	bool place[2];
+	long placeAt;
 	// Set for a surface big enough to be worth scrolling by moving its
 	// origin rather than its contents (the tile buffer). page[0]'s
 	// pixels drift inside block[0] between lo[0] and lo[0] + 2 * SLACK.
@@ -165,15 +190,47 @@ static uint8_t vl_stdl_movesAcc;
 static uint32_t vl_stdl_paceWaitAcc;
 #endif
 
+#ifdef CK_STDL_PROFILE
+// Detectors for what would show as a broken picture, counted for the
+// profile log's GLITCH line: drawing calls made while the Shifter was
+// fetching from the page drawn into, pages moved while it was fetching
+// from them, and flips that took more than one VBL to land.
+uint32_t vl_stdl_drawnShown, vl_stdl_movedShown, vl_stdl_longFlips;
+extern uint32_t sd_stdl_lateVbls, sd_stdl_vbls;
+
+// The Shifter's video counter: the address it fetches from next.
+static inline uint32_t VL_STDL_VideoCounter(void)
+{
+	volatile uint8_t *vc = (volatile uint8_t *)0xFFFF8205UL;
+	return ((uint32_t)vc[0] << 16) | ((uint32_t)vc[2] << 8) | vc[4];
+}
+
+// Whether the Shifter is fetching from these bytes.
+static inline bool VL_STDL_OnScreen(const uint8_t *from, uint32_t bytes)
+{
+	uint32_t vc = VL_STDL_VideoCounter();
+	uint32_t lo = (uint32_t)(uintptr_t)from & 0xFFFFFFUL;
+	return vc >= lo && vc < lo + bytes;
+}
+#endif
+
 static void VL_STDL_WaitFlip(void)
 {
 #ifdef CK_STDL_PROFILE
 	uint32_t t0 = STDL_GetHz38400();
+	int waits = 0;
 #endif
 	while (STDL_ScrollWindowPending())
 	{
 		STDL_WaitVBL();
+#ifdef CK_STDL_PROFILE
+		waits++;
+#endif
 	}
+#ifdef CK_STDL_PROFILE
+	if (waits > 1)
+		vl_stdl_longFlips++;
+#endif
 	vl_stdl_flipPending = false;
 #ifdef CK_STDL_PROFILE
 	vl_stdl_flipWaitAcc += STDL_GetHz38400() - t0;
@@ -226,13 +283,14 @@ uint32_t VL_STDL_HashPages(void *surface)
 {
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
 	uint32_t h = 5381;
-	for (int p = 0; p < surf->pages; ++p)
-	{
-		const uint32_t *l = (const uint32_t *)surf->page[p]->pixels;
-		uint32_t n = ((uint32_t)surf->stride * (uint32_t)surf->h) >> 2;
-		while (n--)
-			h = (h << 5) + h + *l++;
-	}
+	// The page just presented, which is whole. The other still has the
+	// last scroll's edge to redraw, and what is there until then is
+	// whatever the memory it scrolled onto held.
+	int p = surf->pages == 2 ? (surf->activePage ^ 1) : 0;
+	const uint32_t *l = (const uint32_t *)surf->page[p]->pixels;
+	uint32_t n = ((uint32_t)surf->stride * (uint32_t)surf->h) >> 2;
+	while (n--)
+		h = (h << 5) + h + *l++;
 	return h;
 }
 #endif
@@ -242,6 +300,11 @@ static inline void VL_STDL_Writable(VL_STDL_Surface *surf)
 {
 	if (surf->use == VL_SurfaceUsage_FrontBuffer && vl_stdl_flipPending)
 		VL_STDL_WaitFlip();
+#ifdef CK_STDL_PROFILE
+	if (surf->use == VL_SurfaceUsage_FrontBuffer && surf->pages == 2
+		&& VL_STDL_OnScreen(surf->page[surf->activePage]->pixels, (uint32_t)surf->stride * (uint32_t)surf->h))
+		vl_stdl_drawnShown++;
+#endif
 }
 
 // The page drawing goes to (the DOS backend's activePage ? data2 : data).
@@ -306,20 +369,25 @@ void VL_STDL_ConvertMasked(const uint8_t *src, uint8_t *dst, int bw, int h)
 
 void VL_STDL_ShiftSprite(const uint8_t *src, uint8_t *dst, int bw, int h, int px)
 {
+	VL_STDL_ShiftSpriteRows(src, dst, bw, px, 0, h);
+}
+
+void VL_STDL_ShiftSpriteRows(const uint8_t *src, uint8_t *dst, int bw, int px, int row0, int rows)
+{
 	int sgroups = (bw + 1) >> 1;
 	// One group more than the source, always. A shift of up to 15 pixels
 	// pushes the content into the next group; (bw + 2) >> 1 gave that for
 	// an even byte width but not an odd one, which was fine while shifts
 	// stopped at 6 pixels and is not now.
 	int dgroups = sgroups + 1;
-	const uint16_t *s = (const uint16_t *)src;
-	uint16_t *d = (uint16_t *)dst;
+	const uint16_t *s = (const uint16_t *)src + row0 * sgroups * 5;
+	uint16_t *d = (uint16_t *)dst + row0 * dgroups * 5;
 
 	// Each destination word is a 32-bit window over two source words
 	// shifted right by px; beyond the source, masks read as all-preserve
 	// and planes as zero. The row is walked word by word with a carried
 	// previous word, one 32-bit shift per word, no per-word tests.
-	for (int row = 0; row < h; ++row)
+	for (int row = 0; row < rows; ++row)
 	{
 		const uint16_t *sp = s;
 		uint16_t m = 0xFFFF, p0 = 0, p1 = 0, p2 = 0, p3 = 0;
@@ -546,14 +614,30 @@ static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
 	surf->stride = surf->groups * 8;
 	surf->pages = (usage == VL_SurfaceUsage_FrontBuffer && !vl_stdl_copyPresent) ? 2 : 1;
 
+	if (!vl_stdl_slack)
+	{
+		long freeK = (Sversion() < 0x1900 ? (long)Malloc(-1) : (long)Mxalloc(-1, 0) + (long)Mxalloc(-1, 1)) / 1024;
+		vl_stdl_slack = VL_STDL_SLACK_MIN;
+		if (freeK > VL_STDL_SLACK_FREE_K)
+			vl_stdl_slack += ((freeK - VL_STDL_SLACK_FREE_K) * (1024 / 6)) & ~15L;
+		if (vl_stdl_slack > VL_STDL_SLACK_MAX)
+			vl_stdl_slack = VL_STDL_SLACK_MAX;
+#if defined(CK_STDL_PROFILE) && CK_STDL_PROFILE == 3
+		// A test build: so little that pages are copied back all the time.
+		vl_stdl_slack = 2 * 16 * 168;
+#endif
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: %ldK free, %ldK of scroll slack a side\n", freeK, vl_stdl_slack / 1024);
+	}
+
 	if (usage == VL_SurfaceUsage_FrontBuffer)
 	{
 		size_t pageBytes = (size_t)surf->stride * h;
 		for (int p = 0; p < surf->pages; ++p)
 		{
-			// The block is a whole page plus slack either side, aligned
-			// to a group so drifted pointers stay group aligned.
-			size_t blockBytes = pageBytes + 2 * VL_STDL_SLACK + 16;
+			// The block is a whole page plus slack and margin either
+			// side, aligned to a group so drifted pointers stay group
+			// aligned.
+			size_t blockBytes = pageBytes + 2 * VL_STDL_SLACK + 2 * VL_STDL_MARGIN + 16;
 			surf->block[p] = (uint8_t *)malloc(blockBytes);
 			if (!surf->block[p])
 				Quit("VL_STDL_CreateSurface: out of memory for a screen page");
@@ -565,7 +649,7 @@ static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
 			else if (vl_stdl_copyByBlitter)
 				vl_stdl_copyStep = VL_STDL_PlaceInStRam(surf, p, blockBytes) ? 1 : 16;
 			memset(surf->block[p], 0, blockBytes);
-			surf->lo[p] = (uint8_t *)(((uintptr_t)surf->block[p] + 7) & ~(uintptr_t)7);
+			surf->lo[p] = (uint8_t *)(((uintptr_t)surf->block[p] + 7) & ~(uintptr_t)7) + VL_STDL_MARGIN;
 			surf->page[p] = STDL_CreateSurfaceFrom(surf->lo[p] + VL_STDL_SLACK, w, h, surf->stride, NULL, 0);
 			if (!surf->page[p])
 				QuitF("VL_STDL_CreateSurface: %s", STDL_GetError());
@@ -590,6 +674,9 @@ static void *VL_STDL_CreateSurface(int w, int h, VL_SurfaceUsage usage)
 		if (!surf->page[0])
 			QuitF("VL_STDL_CreateSurface: %s", STDL_GetError());
 		surf->canDrift = true;
+		surf->inset = 2 * 16 * (long)surf->stride;
+		if (surf->inset * 4 > VL_STDL_SLACK)
+			surf->inset = 0;
 	}
 	else
 	{
@@ -626,7 +713,7 @@ static long VL_STDL_GetSurfaceMemUse(void *surface)
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
 	long page = (long)surf->stride * surf->h;
 	if (surf->use == VL_SurfaceUsage_FrontBuffer)
-		return surf->pages * (page + 2 * VL_STDL_SLACK);
+		return surf->pages * (page + 2 * VL_STDL_SLACK + 2 * VL_STDL_MARGIN);
 	return surf->canDrift ? page + 2 * VL_STDL_SLACK : page;
 }
 
@@ -899,6 +986,36 @@ static void VL_STDL_SurfaceToSurface(void *src_surface, void *dst_surface, int x
 
 // Overlapping copy within one surface, used by the refresh manager to
 // scroll its tile buffer by a tile. Coordinates round to groups.
+// memmove for a page: the C library's goes a byte at a time where the
+// destination overlaps the source from above, eight times a memcpy's
+// time for 37K. In pieces no longer than the distance moved, none
+// overlaps itself, and each is a memcpy.
+static void VL_STDL_MovePage(uint8_t *to, const uint8_t *from, size_t bytes)
+{
+	if (to < from)
+	{
+		size_t step = (size_t)(from - to);
+		while (bytes)
+		{
+			size_t n = bytes < step ? bytes : step;
+			memcpy(to, from, n);
+			to += n;
+			from += n;
+			bytes -= n;
+		}
+	}
+	else if (to > from)
+	{
+		size_t step = (size_t)(to - from);
+		while (bytes)
+		{
+			size_t n = bytes < step ? bytes : step;
+			bytes -= n;
+			memcpy(to + bytes, from + bytes, n);
+		}
+	}
+}
+
 static void VL_STDL_SurfaceToSelf(void *surface, int x, int y, int sx, int sy, int sw, int sh)
 {
 	VL_STDL_COUNTBLIT();
@@ -931,13 +1048,17 @@ static void VL_STDL_SurfaceToSelf(void *surface, int x, int y, int sx, int sy, i
 		ptrdiff_t shift = (ptrdiff_t)((sx >> 4) - (dg)) * 8
 			+ (ptrdiff_t)(sy - y) * surf->stride;
 		uint8_t *newBase = s->pixels + shift;
-		uint8_t *hi = surf->lo[0] + 2 * VL_STDL_SLACK;
+		uint8_t *lo = surf->lo[0] + surf->inset;
+		uint8_t *hi = surf->lo[0] + 2 * VL_STDL_SLACK - surf->inset;
 
-		if (newBase < surf->lo[0] || newBase > hi)
+		if (newBase < lo || newBase > hi)
 		{
 			// Out of slack: put the page back at the far end and carry on.
-			uint8_t *target = (shift < 0) ? hi : surf->lo[0];
-			memmove(target, s->pixels, (size_t)surf->stride * surf->h);
+			uint8_t *target = (shift < 0) ? hi : lo;
+#ifdef CK_STDL_PROFILE
+			vl_stdl_movesAcc++;
+#endif
+			VL_STDL_MovePage(target, s->pixels, (size_t)surf->stride * surf->h);
 			newBase = target + shift;
 		}
 		s->pixels = newBase;
@@ -1952,21 +2073,102 @@ void VL_STDL_PaceVBLs(int n)
 }
 
 // The game's frame pacing (contract in id_vl_stdl.h).
-// Automatic pacing goes no slower than 3 VBLs a frame (16.7 a second
-// at 50Hz): a frame that needs more is shown late instead, which was
-// better than holding everything to 4 for the sake of a few. A fixed
-// pace can be set up to VL_STDL_PACE_FIXED_MAX.
-#define VL_STDL_PACE_MAX 3
+// Automatic pacing goes no slower than 4 VBLs a frame (12.5 a second
+// at 50Hz): a frame that needs more is shown late instead. It stopped at
+// 3 while a single late frame set the pace; decided over a window, a
+// level whose frames mostly need 4 (the busier ones do on an 8MHz STE,
+// and most do on an ST without hardware scrolling) is steadier there
+// than at 3 with every sixth frame late. A fixed pace can be set up to
+// VL_STDL_PACE_FIXED_MAX.
+#define VL_STDL_PACE_MAX 4
+// A demo moves by the same three tics every frame however long the frame
+// was shown, so a slower pace is a slower game there, not a coarser one:
+// at 4 VBLs it plays at 54% of its speed, against 71% at 3. So from
+// VL_STDL_PACE_DEMO_SLOW VBLs a demo's pace slows only once
+// VL_STDL_PACE_DEMO_LATE frames of a window are late: an 8MHz STE's
+// demos, with a frame in ten late at 3 VBLs, stay there, and a plain
+// ST's, with four in ten, go to a steady 4. Nor is a demo paced faster
+// than its tics take, less 8%: it waits for them anyway (RFL_CalcTics),
+// and three tics are 42.9ms, a little over the two VBLs that a Mega
+// STE's frames fit, so that wait made every frame a third VBL late. At a
+// pace that covers its tics the pacer is the demo's wait
+// (VL_STDL_PaceCoversDemo): two VBLs at 50Hz, the demo 7% fast.
+#define VL_STDL_PACE_DEMO_SLOW 3
+#define VL_STDL_PACE_DEMO_LATE 12
 #define VL_STDL_PACE_FIXED_MAX 6
-// Frames in a row that must fit in one VBL fewer before automatic
-// pacing speeds up: about two seconds.
-#define VL_STDL_PACE_RELAX 40
+// Automatic pacing decides from windows of this many frames (two seconds
+// at 3 VBLs), not from a frame: a pace that follows single frames
+// alternates between two wherever the work is near a whole number of
+// VBLs, and the change of pace is seen far more than the odd late frame.
+#define VL_STDL_PACE_WINDOW 32
+// Late frames that slow the pace, at once: this many within a window, or
+// VL_STDL_PACE_LATE in it and in the window before. One window with four
+// was the rule at first. A level that an 8MHz STE draws at 2 VBLs with
+// one frame in 45 late has such a window every half minute, a busy
+// moment that is over by the next: the pace changed there about four
+// times a minute of play, and once or twice with this.
+#define VL_STDL_PACE_LATE_NOW 8
+#define VL_STDL_PACE_LATE 4
+// Speeding up takes a window in which every frame but one would have
+// fitted the faster pace. Each time the faster pace then fails within
+// VL_STDL_PACE_SETTLE windows (20 seconds at 2 VBLs), twice as many such
+// windows are asked for before the next try, up to this many (30 seconds
+// at 3 VBLs): a level whose frames nearly fit is then left at the slower
+// pace. Which pace such a level gets depends on where in it the player
+// is: two runs of one level on an 8MHz STE spent 87% and 29% of their
+// frames at 2 VBLs, the rest at 3, which is more than these numbers
+// moved it when others were tried.
+#define VL_STDL_PACE_HOLD_MAX 16
+#define VL_STDL_PACE_SETTLE 16
+#ifdef CK_STDL_PROFILE
+// A profile build takes these from OMNISPK.CFG, to try others.
+static int vl_stdl_paceLateCfg = VL_STDL_PACE_LATE, vl_stdl_paceHoldMaxCfg = VL_STDL_PACE_HOLD_MAX, vl_stdl_paceSettleCfg = VL_STDL_PACE_SETTLE;
+static int vl_stdl_paceLateNowCfg = VL_STDL_PACE_LATE_NOW;
+#undef VL_STDL_PACE_LATE_NOW
+#define VL_STDL_PACE_LATE_NOW vl_stdl_paceLateNowCfg
+#undef VL_STDL_PACE_LATE
+#undef VL_STDL_PACE_HOLD_MAX
+#undef VL_STDL_PACE_SETTLE
+#define VL_STDL_PACE_LATE vl_stdl_paceLateCfg
+#define VL_STDL_PACE_HOLD_MAX vl_stdl_paceHoldMaxCfg
+#define VL_STDL_PACE_SETTLE vl_stdl_paceSettleCfg
+#endif
 static int vl_stdl_paceCfg = -1;  // vl_frameVBLs: 0 automatic, n a fixed n
-static int vl_stdl_paceN = 1;     // automatic: VBLs a frame is shown for now
-static int vl_stdl_paceEarly;     // automatic: frames in a row that fitted in fewer
+static int vl_stdl_paceEven = 1;  // vl_evenTics
+static int vl_stdl_paceN = 2;     // automatic: VBLs a frame is shown for now
+static int vl_stdl_paceFrames;    // automatic: frames of this window so far,
+static int vl_stdl_paceLate;      // those shown late,
+static int vl_stdl_paceLateBefore; // the late frames of the window before, at this pace
+static int vl_stdl_paceEarly;     // and those that would have fitted a faster pace
+static int vl_stdl_paceHold = 1;  // clean windows wanted before speeding up
+static int vl_stdl_paceClean;     // clean windows in a row
+static int vl_stdl_paceSince = 1000; // windows since the pace last sped up
+static int vl_stdl_paceTics;      // the game tics a frame at this pace moves by, 0 for the clock's
+static uint8_t vl_stdl_paceEvenTics[VL_STDL_PACE_FIXED_MAX + 1]; // the even step at each pace, 0 for none
+static uint8_t vl_stdl_paceCoverTics[VL_STDL_PACE_FIXED_MAX + 1]; // the most tics each pace's time is within 8% of
+static bool vl_stdl_paceCovers;   // the last frame was held for its demo's tics
 static uint32_t vl_stdl_paceLast; // _frclock at the last frame's present
 
-void VL_STDL_PaceFrame(void)
+#ifdef CK_STDL_PROFILE
+// A profile build writes its figures to the log every 64 frames, which
+// takes 130-290ms on an 8MHz machine. Counted as the game's, those frames
+// were late ones or stalls twice in every other window, so automatic
+// pacing never saw the clean windows it speeds up on and a profile build
+// did not pace as a release build does.
+bool vl_stdl_paceLogged;
+#endif
+
+int VL_STDL_PaceTics(void)
+{
+	return vl_stdl_paceTics;
+}
+
+bool VL_STDL_PaceCoversDemo(void)
+{
+	return vl_stdl_paceCovers;
+}
+
+void VL_STDL_PaceFrame(int minTics, bool demo)
 {
 	volatile uint32_t *frclock = (volatile uint32_t *)0x466;
 	if (vl_stdl_paceCfg < 0)
@@ -1974,40 +2176,133 @@ void VL_STDL_PaceFrame(void)
 		vl_stdl_paceCfg = CFG_GetConfigInt("vl_frameVBLs", 0);
 		if (vl_stdl_paceCfg < 0 || vl_stdl_paceCfg > VL_STDL_PACE_FIXED_MAX)
 			vl_stdl_paceCfg = 0;
-		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: frames paced %s%d VBLs\n",
-			vl_stdl_paceCfg ? "to " : "automatically, up to ", vl_stdl_paceCfg ? vl_stdl_paceCfg : VL_STDL_PACE_MAX);
+		vl_stdl_paceEven = CFG_GetConfigInt("vl_evenTics", 1);
+#ifdef CK_STDL_PROFILE
+		vl_stdl_paceLateCfg = CFG_GetConfigInt("vl_paceLate", vl_stdl_paceLateCfg);
+		vl_stdl_paceLateNowCfg = CFG_GetConfigInt("vl_paceLateNow", vl_stdl_paceLateNowCfg);
+		vl_stdl_paceHoldMaxCfg = CFG_GetConfigInt("vl_paceHoldMax", vl_stdl_paceHoldMaxCfg);
+		vl_stdl_paceSettleCfg = CFG_GetConfigInt("vl_paceSettle", vl_stdl_paceSettleCfg);
+#endif
+		// The even step at each pace: the whole number of the game's
+		// 70Hz tics nearest to the time n VBLs take, where that is
+		// within 8% of it. At 50Hz that is 3, 4, 6, 7 and 8 tics for 2
+		// to 6 VBLs (2.8, 4.2, 5.6, 7 and 8.4), and none for one VBL's
+		// 1.4; at 60Hz 5, 6 and 7 for 4 to 6 VBLs (4.67, 5.83, 7) and
+		// none below, where the nearest step is a seventh out.
+		int hz = STDL_SetRefresh(-1);
+		if (hz < 40 || hz > 80)
+			hz = 50;
+		for (int i = 1; i <= VL_STDL_PACE_FIXED_MAX; i++)
+		{
+			int exact = i * 70; // the VBLs' time in tics, times hz
+			int tics = (exact + hz / 2) / hz;
+			int off = tics * hz - exact;
+			if (off < 0)
+				off = -off;
+			vl_stdl_paceEvenTics[i] = (vl_stdl_paceEven && off * 100 <= exact * 8) ? tics : 0;
+			vl_stdl_paceCoverTics[i] = (exact * 100) / (hz * 92);
+		}
+		CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VL_STDL: frames paced %s%d VBLs at %dHz, %s steps\n",
+			vl_stdl_paceCfg ? "to " : "automatically, up to ", vl_stdl_paceCfg ? vl_stdl_paceCfg : VL_STDL_PACE_MAX,
+			hz, vl_stdl_paceEven ? "even" : "the clock's");
 	}
 	uint32_t now = *frclock;
 	// VBLs since the last present: what this frame would be shown after
 	// with no pacing (the flip comes at the VBL after the present).
 	uint32_t took = now - vl_stdl_paceLast;
+#ifdef CK_STDL_PROFILE
+	if (vl_stdl_paceLogged)
+	{
+		vl_stdl_paceLogged = false;
+		if (took > (uint32_t)(vl_stdl_paceCfg ? vl_stdl_paceCfg : vl_stdl_paceN))
+		{
+			vl_stdl_paceLast = now;
+			return;
+		}
+	}
+#endif
 	// After a stall (a load, a menu) start again from here.
 	if (took > 2 * VL_STDL_PACE_FIXED_MAX)
 	{
 		vl_stdl_paceLast = now;
-		vl_stdl_paceEarly = 0;
+		vl_stdl_paceFrames = vl_stdl_paceLate = vl_stdl_paceEarly = 0;
+		vl_stdl_paceLateBefore = 0;
+		vl_stdl_paceTics = 0;
+		vl_stdl_paceCovers = false;
 		return;
 	}
 	int n = vl_stdl_paceCfg;
 	if (!n)
 	{
-		// A late frame sets the pace at once: that frame is late either
-		// way, and the next ones are likely to be as slow. Speeding up
-		// waits until the frames have fitted in fewer VBLs for a while,
-		// so that a pace on the edge between two does not alternate.
-		if (took >= (uint32_t)vl_stdl_paceN)
-		{
-			if (took > (uint32_t)vl_stdl_paceN)
-				vl_stdl_paceN = took < VL_STDL_PACE_MAX ? (int)took : VL_STDL_PACE_MAX;
-			vl_stdl_paceEarly = 0;
-		}
-		else if (++vl_stdl_paceEarly >= VL_STDL_PACE_RELAX)
-		{
-			vl_stdl_paceN--;
-			vl_stdl_paceEarly = 0;
-		}
+		// No faster than the tics the game waits for whatever the pace:
+		// one VBL is less than the two a frame of play takes, so that
+		// pace was only ever tried and given up.
+		int min = 1, max = VL_STDL_PACE_MAX;
+		while (min < VL_STDL_PACE_MAX && vl_stdl_paceCoverTics[min] < minTics)
+			min++;
 		n = vl_stdl_paceN;
+		if (n < min)
+			n = min;
+		int lateNow = VL_STDL_PACE_LATE_NOW, lateTwice = VL_STDL_PACE_LATE;
+		if (demo && n >= VL_STDL_PACE_DEMO_SLOW)
+			lateNow = lateTwice = VL_STDL_PACE_DEMO_LATE;
+		vl_stdl_paceFrames++;
+		if (took > (uint32_t)n)
+			vl_stdl_paceLate++;
+		else if (took < (uint32_t)n)
+			vl_stdl_paceEarly++;
+		bool restart = false;
+		if (n < max && (vl_stdl_paceLate >= lateNow
+			|| (vl_stdl_paceLate >= lateTwice && vl_stdl_paceLateBefore >= lateTwice)))
+		{
+			// Too slow for this pace. If it had only just sped up, be
+			// slower to believe the next quiet spell.
+			n++;
+			if (vl_stdl_paceSince < VL_STDL_PACE_SETTLE)
+			{
+				if (vl_stdl_paceHold < VL_STDL_PACE_HOLD_MAX)
+					vl_stdl_paceHold *= 2;
+			}
+			else
+				vl_stdl_paceHold = 1;
+			vl_stdl_paceSince = VL_STDL_PACE_SETTLE;
+			vl_stdl_paceClean = 0;
+			vl_stdl_paceLate = 0;
+			restart = true;
+		}
+		else if (vl_stdl_paceFrames >= VL_STDL_PACE_WINDOW)
+		{
+			if (vl_stdl_paceSince < VL_STDL_PACE_SETTLE)
+				vl_stdl_paceSince++;
+			if (n > min && !vl_stdl_paceLate && vl_stdl_paceEarly >= VL_STDL_PACE_WINDOW - 1)
+			{
+				if (++vl_stdl_paceClean >= vl_stdl_paceHold)
+				{
+					n--;
+					vl_stdl_paceClean = 0;
+					vl_stdl_paceSince = 0;
+					vl_stdl_paceLate = 0;
+				}
+			}
+			else
+				vl_stdl_paceClean = 0;
+			restart = true;
+		}
+		if (restart)
+		{
+			// A window's late frames count towards the next one's
+			// only at the same pace.
+			vl_stdl_paceLateBefore = vl_stdl_paceLate;
+			vl_stdl_paceFrames = vl_stdl_paceLate = vl_stdl_paceEarly = 0;
+		}
+		vl_stdl_paceN = n;
 	}
+	// The step, the same for every frame at this pace. The clock's own
+	// count comes out as 3,3,3,3,2 at 2 VBLs of a 50Hz display and
+	// 4,4,4,4,5 at 3, a scroll that jolts every fifth frame; the even
+	// step runs the game 7% fast at 2 VBLs and 5% slow at 3 in exchange.
+	vl_stdl_paceTics = vl_stdl_paceEvenTics[n];
+	vl_stdl_paceCovers = demo && vl_stdl_paceCoverTics[n] >= minTics;
 #ifdef CK_STDL_PROFILE
 	uint32_t t0 = STDL_GetHz38400();
 #endif
@@ -2028,6 +2323,86 @@ bool VL_STDL_SmoothScroll(void)
 // Scrolling and presenting
 // ===================================================================
 
+void SD_STDL_RequeueVBL(void); // id_sd_stdl.c
+
+// Copies a page that has left its travel back to the far end of it.
+static void VL_STDL_CopyBack(VL_STDL_Surface *surf, int p)
+{
+	uint8_t *from = surf->page[p]->pixels;
+	uint8_t *lo = surf->lo[p];
+	uint8_t *hi = lo + 2 * VL_STDL_SLACK;
+	size_t pageBytes = (size_t)surf->stride * surf->h;
+	uint8_t *target = (from < lo) ? hi : lo;
+#ifdef CK_STDL_PROFILE
+	vl_stdl_movesAcc++;
+	if (surf->pages == 2 && (VL_STDL_OnScreen(from, pageBytes) || VL_STDL_OnScreen(target, pageBytes)))
+		vl_stdl_movedShown++;
+#endif
+	VL_STDL_MovePage(target, from, pageBytes);
+	surf->page[p]->pixels = target;
+}
+
+void VL_STDL_BeginDraw(void)
+{
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)vl_emuegavgaadapter.screen;
+	if (!surf || surf->use != VL_SurfaceUsage_FrontBuffer)
+		return;
+	int p = surf->pages == 2 ? surf->activePage : 0;
+	if (surf->place[p])
+	{
+		// Every tile of it is redrawn this frame (RF_Reposition marked
+		// them), so nothing has to come along.
+		surf->place[p] = false;
+		if (surf->placeAt >= 0 && surf->placeAt <= 2 * VL_STDL_SLACK)
+		{
+			if (surf->pages == 2)
+				VL_STDL_Writable(surf);
+			surf->page[p]->pixels = surf->lo[p] + surf->placeAt;
+			return;
+		}
+	}
+	uint8_t *at = surf->page[p]->pixels;
+	if (at >= surf->lo[p] && at <= surf->lo[p] + 2 * VL_STDL_SLACK)
+		return;
+	// The page drawn on is off the screen once the last flip has landed.
+	VL_STDL_Writable(surf);
+	VL_STDL_CopyBack(surf, p);
+}
+
+void VL_STDL_PlaceForScroll(void *surface, int tilesAbove, int tilesBelow, int tilesLeft, int tilesRight)
+{
+	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
+	if (!surf || !(surf->canDrift || (surf->use == VL_SurfaceUsage_FrontBuffer && surf->lo[0])))
+		return;
+	if (tilesAbove < 0)
+		tilesAbove = 0;
+	if (tilesBelow < 0)
+		tilesBelow = 0;
+	if (tilesLeft < 0)
+		tilesLeft = 0;
+	if (tilesRight < 0)
+		tilesRight = 0;
+	// Bytes the origin can still travel down and up through memory.
+	uint32_t up = (uint32_t)tilesAbove * 16 * (uint32_t)surf->stride + (uint32_t)tilesLeft * 8;
+	uint32_t down = (uint32_t)tilesBelow * 16 * (uint32_t)surf->stride + (uint32_t)tilesRight * 8;
+	uint32_t range = (uint32_t)(2 * VL_STDL_SLACK - 2 * surf->inset);
+	uint32_t at;
+	if (up + down <= range)
+		at = up + (range - up - down) / 2;
+	else
+		// Not all of it fits: in proportion (in sixteenths of a byte's
+		// worth, to stay inside 32 bits without a long division).
+		at = (((range >> 4) * (up >> 4)) / ((up + down) >> 4)) << 4;
+	at &= ~(uint32_t)7;
+	if (surf->use == VL_SurfaceUsage_FrontBuffer)
+	{
+		surf->placeAt = (long)at;
+		surf->place[0] = surf->place[1] = true;
+	}
+	else
+		surf->page[0]->pixels = surf->lo[0] + surf->inset + at;
+}
+
 static void VL_STDL_ScrollSurface(void *surface, int x, int y)
 {
 	VL_STDL_Surface *surf = (VL_STDL_Surface *)surface;
@@ -2037,23 +2412,24 @@ static void VL_STDL_ScrollSurface(void *surface, int x, int y)
 		// Move the logical origin of every page by moving its base
 		// pointer, copying a page back to the other end of its block
 		// when the pointer would leave it.
+		// A page that has left its travel is copied back by
+		// VL_STDL_BeginDraw, when it is the page drawn on: the page on
+		// show cannot be, as the Shifter would fetch the copy half made.
+		// Past the margin there is no memory, so there it is copied
+		// whatever it shows (two scrolls without a frame drawn between:
+		// not something the refresh manager does).
 		ptrdiff_t shift = (ptrdiff_t)(x >> 4) * 8 + (ptrdiff_t)y * surf->stride;
-		size_t pageBytes = (size_t)surf->stride * surf->h;
+		// A page still to be placed has scrolled from there as well.
+		surf->placeAt += shift;
 		for (int p = 0; p < surf->pages; ++p)
 		{
-			uint8_t *newBase = surf->page[p]->pixels + shift;
+			surf->page[p]->pixels += shift;
 			uint8_t *hi = surf->lo[p] + 2 * VL_STDL_SLACK;
-			if (newBase < surf->lo[p] || newBase > hi)
+			if (surf->page[p]->pixels < surf->lo[p] - VL_STDL_MARGIN || surf->page[p]->pixels > hi + VL_STDL_MARGIN)
 			{
-				uint8_t *target = (shift < 0) ? hi : surf->lo[p];
 				VL_STDL_Writable(surf);
-#ifdef CK_STDL_PROFILE
-				vl_stdl_movesAcc++;
-#endif
-				memmove(target, surf->page[p]->pixels, pageBytes);
-				newBase = target + shift;
+				VL_STDL_CopyBack(surf, p);
 			}
-			surf->page[p]->pixels = newBase;
 		}
 	}
 	else
@@ -2126,6 +2502,10 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 	vl_stdl_paceWaitAcc = 0;
 	vl_stdl_flipWaitAcc = 0;
 	vl_stdl_movesAcc = 0;
+	// In play the records are written out whenever they fill: a hitch,
+	// but one between the windows measured.
+	if (vl_stdl_nFrames >= VL_STDL_FRAMES && IN_DemoGetMode() == IN_Demo_Off)
+		VL_STDL_FrameDump("play");
 	{
 		static uint32_t presents, lastMs, lastBlits, lastVbl;
 		static uint16_t vblHist[6];
@@ -2141,6 +2521,18 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 		{
 			CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "CADENCE(64): 0:%u 1:%u 2:%u 3:%u 4:%u 5+:%u\n",
 				vblHist[0], vblHist[1], vblHist[2], vblHist[3], vblHist[4], vblHist[5]);
+			{
+				static uint32_t l[5];
+				CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "GLITCH(64): drawnshown %lu movedshown %lu longflips %lu latevbls %lu of %lu pace %d hold %d\n",
+					(unsigned long)(vl_stdl_drawnShown - l[0]), (unsigned long)(vl_stdl_movedShown - l[1]),
+					(unsigned long)(vl_stdl_longFlips - l[2]), (unsigned long)(sd_stdl_lateVbls - l[3]),
+					(unsigned long)(sd_stdl_vbls - l[4]), vl_stdl_paceN, vl_stdl_paceHold);
+				l[0] = vl_stdl_drawnShown;
+				l[1] = vl_stdl_movedShown;
+				l[2] = vl_stdl_longFlips;
+				l[3] = sd_stdl_lateVbls;
+				l[4] = sd_stdl_vbls;
+			}
 			memset(vblHist, 0, sizeof(vblHist));
 			uint32_t now = STDL_GetTicks();
 			uint32_t ms = now - lastMs;
@@ -2201,6 +2593,8 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 		}
 		return;
 	}
+	// STDL's scroll slot is in the VBL queue now: the sound goes behind it.
+	SD_STDL_RequeueVBL();
 	// The old front page becomes the drawing target, but it stays on
 	// screen until STDL has programmed the new window; the first write
 	// to it waits (VL_STDL_Writable). Meanwhile the game gets on with its

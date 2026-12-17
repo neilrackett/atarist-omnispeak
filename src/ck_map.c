@@ -66,6 +66,50 @@ void CK_DemoSignSpawn()
 	}
 }
 
+#ifdef VL_STDL
+// Tells the refresh manager which columns of the box just placed are
+// solid (RF_SetSpriteOpaque): those whose mask is clear in every row of
+// its art, the longest run of them. The score box is all but its first
+// three and last few; any sprite's answer is right for it, if short.
+static void CK_BoxIsSolid(CK_object *box, int chunk)
+{
+	static int lastChunk = -1, solidX, solidW;
+	static const void *lastArt;
+	VH_ShiftedSprite *spr = (VH_ShiftedSprite *)CA_GetGrChunk(chunk, 0, "ScoreBox", true);
+	if (chunk != lastChunk || (const void *)spr != lastArt)
+	{
+		VH_SpriteTableEntry entry = VH_GetSpriteTableEntry(chunk - ca_gfxInfoE.offSprites);
+		int groups = (entry.width + 1) >> 1;
+		lastChunk = chunk;
+		lastArt = spr;
+		solidX = solidW = 0;
+		// A column's bit, set where any row has it see-through.
+		const uint16_t *mask = (const uint16_t *)spr->data;
+		int run = 0;
+		for (int g = 0; g < groups; ++g)
+		{
+			uint16_t any = 0;
+			for (int row = 0; row < entry.height; ++row)
+				any |= mask[(row * groups + g) * 5];
+			for (int bit = 0; bit < 16; ++bit, any <<= 1)
+			{
+				if (any & 0x8000)
+					run = 0;
+				else if (++run > solidW)
+				{
+					solidW = run;
+					solidX = g * 16 + bit + 1 - run;
+				}
+			}
+		}
+	}
+	if (box->sde && solidW >= 32)
+		RF_SetSpriteOpaque(box->sde, solidX, solidW);
+}
+#else
+#define CK_BoxIsSolid(box, chunk)
+#endif
+
 void CK_DemoSign(CK_object *demo)
 {
 	if (demo->posX == rf_scrollXUnit && demo->posY == rf_scrollYUnit)
@@ -75,6 +119,7 @@ void CK_DemoSign(CK_object *demo)
 
 	//place demo sprite in center top
 	RF_AddSpriteDraw(&(demo->sde), demo->posX + 0x0A00 - 0x200, demo->posY + 0x80, CK_CHUNKNUM(SPR_DEMOSIGN), false, 3);
+	CK_BoxIsSolid(demo, CK_CHUNKNUM(SPR_DEMOSIGN));
 }
 
 /*
@@ -104,8 +149,22 @@ void CK_ScoreBoxDrawTile8(int tilenum, uint8_t *dest, int destWidth, int planeSi
 	int offset = (int)(dest - spr->data) - planeSize;
 	VL_STDL_PokeTile8(spr->data, destWidth, offset % destWidth, offset / destWidth, src);
 }
-#define CK_SCOREBOX_SHIFT VL_STDL_ShiftSprite
+// The box's shifted copies whose numbers are out of date: a bit for each
+// band of rows that holds numbers (the score's, and the shots' and
+// lives'), for each copy, under the first of its slots. A copy is remade
+// when the box is next drawn with it, and only those rows of it: all of
+// every copy at once, as the original's ShiftScore does, takes an 8MHz
+// 68000 about 110ms, a freeze of six frames at every point scored and
+// every shot.
+static uint8_t ck_scoreBoxStale[VH_MAXSPRSHIFTS];
+#define CK_SCOREBOX_STALE(band) \
+	do \
+	{ \
+		for (int _i = 1; _i < VH_MAXSPRSHIFTS; ++_i) \
+			ck_scoreBoxStale[_i] |= (band); \
+	} while (0)
 #else
+#define CK_SCOREBOX_STALE(band)
 #define CK_SCOREBOX_SHIFT CAL_ShiftSprite
 void CK_ScoreBoxDrawTile8(int tilenum, uint8_t *dest, int destWidth, int planeSize)
 {
@@ -178,6 +237,7 @@ void CK_UpdateScoreBox(CK_object *scorebox)
 		scorebox->user1 = ck_gameState.keenScore >> 16;
 		scorebox->user2 = ck_gameState.keenScore & 0xFFFF;
 		updated = true;
+		CK_SCOREBOX_STALE(1);
 	}
 
 	// Draw the number of shots if it's changed
@@ -215,6 +275,7 @@ void CK_UpdateScoreBox(CK_object *scorebox)
 		scorebox->user3 = ck_gameState.numShots;
 
 		updated = true;
+		CK_SCOREBOX_STALE(2);
 	}
 
 	// Draw the number of lives if it's changed
@@ -251,7 +312,20 @@ void CK_UpdateScoreBox(CK_object *scorebox)
 
 		scorebox->user4 = ck_gameState.numLives;
 		updated = true;
+		CK_SCOREBOX_STALE(2);
 	}
+
+#ifndef VL_STDL
+	if (updated)
+	{
+		// Only when a number changed: this ran whenever the box moved
+		// too, which is every frame of a scroll.
+		for (int i = 1; i < VH_MAXSPRSHIFTS; ++i)
+			if (spr->sprShiftOffset[i] != spr->sprShiftOffset[i - 1])
+				CK_SCOREBOX_SHIFT(spr->data, &spr->data[spr->sprShiftOffset[i]],
+					box.width, box.height, i * 2);
+	}
+#endif
 
 	// Now draw the scorebox to the screen
 	if (scorebox->posX != rf_scrollXUnit || scorebox->posY != rf_scrollYUnit)
@@ -263,17 +337,25 @@ void CK_UpdateScoreBox(CK_object *scorebox)
 
 	if (updated)
 	{
-		// Regenerate every pre-shifted copy, however many the sprite has.
-		// Slots that share an offset are the same copy, and the first
-		// slot using a copy is the one whose pixel shift made it, so
-		// slot * 2 is that shift. This was three hardcoded slots, which
-		// was right when there were four; the ST now has eight, and the
-		// scorebox is drawn at any of them.
-		for (int i = 1; i < VH_MAXSPRSHIFTS; ++i)
-			if (spr->sprShiftOffset[i] != spr->sprShiftOffset[i - 1])
-				CK_SCOREBOX_SHIFT(spr->data, &spr->data[spr->sprShiftOffset[i]],
-					box.width, box.height, i * 2);
 		RF_AddSpriteDraw(&scorebox->sde, scorebox->posX + 0x40, scorebox->posY + 0x40, CK_CHUNKNUM(SPR_SCOREBOX), false, 3);
+		CK_BoxIsSolid(scorebox, CK_CHUNKNUM(SPR_SCOREBOX));
+#ifdef VL_STDL
+		// Bring the copy this draws with up to date. Slots that share an
+		// offset are one copy, and the first of them is the one whose
+		// pixel shift made it, so slot * 2 is that shift.
+		int slot = scorebox->sde->shift;
+		while (slot > 0 && spr->sprShiftOffset[slot - 1] == spr->sprShiftOffset[slot])
+			slot--;
+		if (slot > 0 && ck_scoreBoxStale[slot])
+		{
+			uint8_t *copy = &spr->data[spr->sprShiftOffset[slot]];
+			if (ck_scoreBoxStale[slot] & 1)
+				VL_STDL_ShiftSpriteRows(spr->data, copy, box.width, slot * 2, 4, 8);
+			if (ck_scoreBoxStale[slot] & 2)
+				VL_STDL_ShiftSpriteRows(spr->data, copy, box.width, slot * 2, 20, 8);
+			ck_scoreBoxStale[slot] = 0;
+		}
+#endif
 	}
 }
 

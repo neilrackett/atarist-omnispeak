@@ -49,6 +49,8 @@ void VL_STDL_ConvertMasked(const uint8_t *src, uint8_t *dst, int bw, int h);
 // pixels into a converted masked sprite of bw + 1 bytes: the ST twin of
 // CAL_ShiftSprite.
 void VL_STDL_ShiftSprite(const uint8_t *src, uint8_t *dst, int bw, int h, int px);
+// The same for some of the sprite's rows, where only those changed.
+void VL_STDL_ShiftSpriteRows(const uint8_t *src, uint8_t *dst, int bw, int px, int row0, int rows);
 
 // Unpack one plane of a converted unmasked bitmap into 1bpp rows of bw
 // bytes, for code which reads EGA planes as monochrome pictures.
@@ -92,10 +94,35 @@ void VL_STDL_PaceVBLs(int n);
 // time, which is the jerkiness, and a 68000 at 8MHz takes from one to
 // three VBLs a frame. OMNISPK.CFG's vl_frameVBLs sets the number: 1
 // paces nothing, 2 to 6 hold every frame to that many, and 0, the
-// default, uses the fewest (up to 3) that recent frames have all fitted
-// in, moving up at once when one does not and back down once they have
-// fitted in fewer for a while.
-void VL_STDL_PaceFrame(void);
+// default, uses the fewest (up to 4) that the last couple of seconds'
+// frames fitted in: slower once several of them were late, faster once
+// all would have fitted, and warier of that each time it did not last.
+// minTics is the tics the game waits for before every frame whatever the
+// pace (two in play, a demo's three): automatic pacing goes no faster
+// than those take, less 8%. A demo's frames all move the game by those
+// tics, so there a slower pace is a slower game, and it takes far more
+// late frames to slow one past 3 VBLs.
+void VL_STDL_PaceFrame(int minTics, bool demo);
+// Whether the last frame was held for at least its demo's tics, less
+// 8%: the demo then need not wait for them itself, which at 50Hz would
+// take a frame that fits two VBLs (40ms) into a third (three tics are
+// 42.9ms).
+bool VL_STDL_PaceCoversDemo(void);
+// The game tics a frame at the present pace moves by, or 0 where the
+// game should count them from its clock: the frame after a stall,
+// vl_evenTics = 0, or a pace whose time is not within 8% of a whole
+// number of tics (one VBL at 50Hz, up to three at 60Hz).
+int VL_STDL_PaceTics(void);
+// Scrolling moves a screen page's (and the tile buffer's) origin through
+// spare memory either side of it, and copies the page back when that
+// runs out. PlaceForScroll, called when the refresh manager is about to
+// redraw a surface whole, puts its origin where the scrolling still to
+// come fits best: the view can go this many tiles each way.
+void VL_STDL_PlaceForScroll(void *surface, int tilesAbove, int tilesBelow, int tilesLeft, int tilesRight);
+// Called before a frame's drawing: copies back the screen page about to
+// be drawn on if it has run out, now that it is off the screen (the page
+// on show is never moved: the Shifter would fetch it half copied).
+void VL_STDL_BeginDraw(void);
 // False where presenting cannot scroll by single pixels (a plain ST:
 // no scroll registers and no BLiTTER), so a scroller would jump.
 bool VL_STDL_SmoothScroll(void);

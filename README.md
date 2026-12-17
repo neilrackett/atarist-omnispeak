@@ -58,13 +58,24 @@ the shipped file sets 10: real speed down to 7 frames a second, at the
 cost of bigger jumps between collision checks when it is that slow.
 
 `vl_frameVBLs` sets how evenly frames are shown. An 8MHz machine takes
-one to three 50Hz screen refreshes to draw a frame, and frames shown
-for uneven times make scrolling look jerky even when the frame rate is
+two to four 50Hz screen refreshes to draw a frame, and frames shown for
+uneven times make scrolling look jerky even when the frame rate is
 fine. By default (0) the game holds every frame to the fewest refreshes
-that recent frames have all fitted in, up to 3. Set 1 to show each frame
-as soon as it is ready, as earlier versions did: a slightly higher
-frame rate, but less even. Set 2 to 6 to hold every frame to exactly
-that many.
+that the last few seconds' frames fitted in, up to 4: it slows down
+once several frames have come late and speeds up again once they would
+all have fitted. Set 2 to 6 to hold every frame to exactly that many.
+2 is 25 frames a second, which a 16MHz Mega STE keeps up in most levels
+and an 8MHz STE in the quieter ones; 3 is 16.7, which an 8MHz STE keeps
+up nearly everywhere. Set 1 to show each frame as soon as it is ready:
+a slightly higher frame rate, but less even.
+
+`vl_evenTics` makes a paced game move by the same step every frame. The
+game's clock ticks 70 times a second and the screen refreshes 50 times,
+so the time between frames comes out as 3, 3, 3, 3, 2 ticks or 4, 4, 4,
+4, 5, and a scroll that follows it jolts every fifth frame. By default
+(1) every frame moves by the nearest whole number of ticks instead,
+which runs the game 7% fast at 2 or 4 refreshes a frame and 5% slow at
+3. Set 0 for the exact speed and the uneven steps.
 
 ## Work in progress
 

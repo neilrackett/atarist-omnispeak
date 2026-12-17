@@ -52,6 +52,13 @@ static bool rf_varsCalibrated;
 static uint32_t rf_nTiles;
 extern uint32_t vl_stdl_fast, vl_stdl_slow;
 extern uint32_t sd_stdl_serviceMs, sd_stdl_serviceCalls;
+extern struct
+{
+	int32_t size;
+	int32_t block;
+	uint32_t hash;
+} sd_mush[32];
+extern volatile uint32_t sd_mushCount;
 #define RF_PH(i) do { uint32_t n = STDL_GetTicks(); rf_ph[i] += n - rf_phLast; rf_phLast = n; \
 	uint32_t f = STDL_GetHz38400(); rf_fph[i] += f - rf_fphLast; rf_fphLast = f; } while (0)
 #else
@@ -108,6 +115,8 @@ typedef struct RF_SpriteEraser
 
 // Pool from which sprite draw entries are allocated.
 RF_SpriteDrawEntry rf_spriteTable[RF_MAX_SPRITETABLEENTRIES];
+// The sprite that is a solid block, if there is one (RF_SetSpriteOpaque).
+static RF_SpriteDrawEntry *rf_opaqueSprite;
 RF_SpriteDrawEntry *rf_freeSpriteTableEntry;
 
 RF_SpriteDrawEntry *rf_firstSpriteTableEntry[RF_NUM_SPRITE_Z_LAYERS];
@@ -331,6 +340,7 @@ void RFL_SetupSpriteTable()
 {
 	rf_freeSpriteTableEntry = rf_spriteTable;
 	rf_numSpriteDraws = 0;
+	rf_opaqueSprite = 0;
 
 	for (int i = 0; i < RF_MAX_SPRITETABLEENTRIES - 1; ++i)
 	{
@@ -1331,6 +1341,11 @@ void RFL_CalcTics()
 			if (rf_demoFree)
 				break;
 #endif
+#ifdef VL_STDL
+			// The pacer has held the frame for that long already.
+			if (VL_STDL_PaceCoversDemo())
+				break;
+#endif
 			// As long as this takes no more than 10ms...
 			SD_WaitTick();
 		}
@@ -1360,6 +1375,15 @@ void RFL_CalcTics()
 		SD_SetTimeCount(SD_GetTimeCount() - (SD_GetSpriteSync() - rf_maxTics));
 		SD_SetSpriteSync(rf_maxTics);
 	}
+#ifdef VL_STDL
+	// Frames are paced to a whole number of VBLs, which is not a whole
+	// number of tics: the pacer gives the same step for each instead.
+	{
+		int even = VL_STDL_PaceTics();
+		if (even)
+			SD_SetSpriteSync(even > rf_maxTics ? rf_maxTics : even);
+	}
+#endif
 }
 
 void RF_Reposition(int scrollXunit, int scrollYunit)
@@ -1370,6 +1394,19 @@ void RF_Reposition(int scrollXunit, int scrollYunit)
 	RF_RepositionLimit(scrollXunit, scrollYunit);
 	int scrollXtile = RF_UnitToTile(rf_scrollXUnit);
 	int scrollYtile = RF_UnitToTile(rf_scrollYUnit);
+
+#ifdef VL_STDL
+	// Everything is about to be redrawn, so the buffers can start from
+	// wherever leaves the most room for the scrolling to come.
+	{
+		int above = scrollYtile - RF_UnitToTile(rf_scrollYMinUnit);
+		int below = RF_UnitToTile(rf_scrollYMaxUnit) - scrollYtile;
+		int left = scrollXtile - RF_UnitToTile(rf_scrollXMinUnit);
+		int right = RF_UnitToTile(rf_scrollXMaxUnit) - scrollXtile;
+		VL_STDL_PlaceForScroll(rf_tileBuffer, above, below, left, right);
+		VL_STDL_PlaceForScroll(vl_emuegavgaadapter.screen, above, below, left, right);
+	}
+#endif
 
 	RFL_SetupOnscreenAnimList();
 
@@ -1524,20 +1561,97 @@ void RF_RemoveSpriteDraw(RF_SpriteDrawEntry **drawEntry)
 	(*((*drawEntry)->prevNextPtr)) = (*drawEntry)->next;
 	(*drawEntry)->next = rf_freeSpriteTableEntry;
 	rf_freeSpriteTableEntry = *drawEntry;
+	(*drawEntry)->opaqueW = 0;
+	if (rf_opaqueSprite == *drawEntry)
+		rf_opaqueSprite = 0;
 	*drawEntry = 0;
+}
+
+// Restores a rectangle of the page being drawn on from the tile buffer
+// (buffer pixels, already inside the buffer), and marks its tiles for
+// the sprites over them to be drawn again.
+static void RFL_EraseRect(int pxX, int pxY, int pxW, int pxH, int activeBuffer, uint8_t *dirty)
+{
+	if (pxW < 1 || pxH < 1)
+		return;
+	{
+		// Widen the restore to whole 16-pixel groups. Source and
+		// destination are the same coordinates in the tile buffer
+		// and the page, so the extra pixels are painted with the
+		// background that already belongs there, and every sprite
+		// for this frame is drawn after all the erasers run. That
+		// makes it a group-aligned copy, which the backend does
+		// directly instead of through the general clipped blitter.
+		int ex = pxX & ~15;
+		int ew = ((pxX + pxW + 15) & ~15) - ex;
+		if (ex + ew > RF_BUFFER_WIDTH_PIXELS)
+			ew = RF_BUFFER_WIDTH_PIXELS - ex;
+		VL_SurfaceToScreen(rf_tileBuffer, ex, pxY, ex, pxY, ew, pxH);
+	}
+
+	// Mark the affected tiles dirty with '2', to force sprites to
+	// redraw.
+	int tileX1 = RF_PixelToTile(pxX);
+	int tileY1 = RF_PixelToTile(pxY);
+	int tileX2 = RF_PixelToTile(pxX + pxW - 1);
+	int tileY2 = RF_PixelToTile(pxY + pxH - 1);
+	if (tileX2 > RF_BUFFER_WIDTH_TILES - 1)
+		tileX2 = RF_BUFFER_WIDTH_TILES - 1;
+	if (tileY2 > RF_BUFFER_HEIGHT_TILES - 1)
+		tileY2 = RF_BUFFER_HEIGHT_TILES - 1;
+	for (int ty = tileY1; ty <= tileY2; ++ty)
+	{
+		int o = RFL_DirtyOffset(tileX1, ty);
+		for (int tx = tileX1; tx <= tileX2; ++tx)
+		{
+			if (!dirty[o])
+				RFL_PushDirty(activeBuffer, o);
+			dirty[o] = 2;
+			if (++o >= RF_BUFFER_SIZE)
+				o = 0;
+		}
+	}
 }
 
 void RFL_ProcessSpriteErasers()
 {
-#ifndef ALWAYS_REDRAW
 	int activeBuffer = VL_GetActiveBuffer();
+#ifndef ALWAYS_REDRAW
 	int arrayBase = RF_MAX_SPRITETABLEENTRIES * activeBuffer;
 	int eraserEnd = arrayBase + rf_freeSpriteEraserIndex[activeBuffer];
 	uint8_t *dirty = rf_dirtyBlocks[activeBuffer];
+	int scrollPxX = RF_UnitToTile(rf_scrollXUnit) * 16;
+	int scrollPxY = RF_UnitToTile(rf_scrollYUnit) * 16;
+
+	// The solid block's rectangle in the buffer, if there is one. It is
+	// on this page where it now is, or will be drawn there this frame
+	// (it has updates owing), over everything: what an eraser would put
+	// back under it is never seen. So erasers go round it. The tiles
+	// they do restore are still marked, and the block is drawn again if
+	// any are its own: an eraser's edge is widened to whole groups, which
+	// can take a few pixels off the block's side.
+	int ox1 = 0, oy1 = 0, ox2 = 0, oy2 = 0;
+	if (rf_opaqueSprite && rf_opaqueSprite->opaqueW > 0)
+	{
+		ox1 = rf_opaqueSprite->x + rf_opaqueSprite->opaqueX - scrollPxX;
+		oy1 = rf_opaqueSprite->y - scrollPxY;
+		ox2 = ox1 + rf_opaqueSprite->opaqueW;
+		oy2 = oy1 + rf_opaqueSprite->sh;
+		if (ox1 < 0)
+			ox1 = 0;
+		if (oy1 < 0)
+			oy1 = 0;
+		if (ox2 > RF_BUFFER_WIDTH_PIXELS)
+			ox2 = RF_BUFFER_WIDTH_PIXELS;
+		if (oy2 > RF_BUFFER_HEIGHT_PIXELS)
+			oy2 = RF_BUFFER_HEIGHT_PIXELS;
+	}
+	bool opaque = ox2 > ox1 && oy2 > oy1;
+
 	for (int i = arrayBase; i < eraserEnd; ++i)
 	{
-		rf_spriteErasers[i].pxX -= RF_UnitToTile(rf_scrollXUnit) * 16;
-		rf_spriteErasers[i].pxY -= RF_UnitToTile(rf_scrollYUnit) * 16;
+		rf_spriteErasers[i].pxX -= scrollPxX;
+		rf_spriteErasers[i].pxY -= scrollPxY;
 
 		if (rf_spriteErasers[i].pxX < 0)
 		{
@@ -1566,50 +1680,34 @@ void RFL_ProcessSpriteErasers()
 		if (rf_spriteErasers[i].pxW < 1 || rf_spriteErasers[i].pxH < 1)
 			continue;
 
+		int x1 = rf_spriteErasers[i].pxX, y1 = rf_spriteErasers[i].pxY;
+		if (opaque && x1 < ox2 && x2 > ox1 && y1 < oy2 && y2 > oy1)
 		{
-			// Widen the restore to whole 16-pixel groups. Source and
-			// destination are the same coordinates in the tile buffer
-			// and the page, so the extra pixels are painted with the
-			// background that already belongs there, and every sprite
-			// for this frame is drawn after all the erasers run. That
-			// makes it a group-aligned copy, which the backend does
-			// directly instead of through the general clipped blitter.
-			int ex = rf_spriteErasers[i].pxX & ~15;
-			int ew = ((rf_spriteErasers[i].pxX + rf_spriteErasers[i].pxW + 15) & ~15) - ex;
-			if (ex + ew > RF_BUFFER_WIDTH_PIXELS)
-				ew = RF_BUFFER_WIDTH_PIXELS - ex;
-			VL_SurfaceToScreen(rf_tileBuffer,
-					ex, rf_spriteErasers[i].pxY,
-					ex, rf_spriteErasers[i].pxY,
-					ew, rf_spriteErasers[i].pxH);
+			// What is above the block, below it, and either side of it.
+			RFL_EraseRect(x1, y1, x2 - x1, oy1 - y1, activeBuffer, dirty);
+			RFL_EraseRect(x1, oy2, x2 - x1, y2 - oy2, activeBuffer, dirty);
+			int my1 = y1 > oy1 ? y1 : oy1, my2 = y2 < oy2 ? y2 : oy2;
+			RFL_EraseRect(x1, my1, ox1 - x1, my2 - my1, activeBuffer, dirty);
+			RFL_EraseRect(ox2, my1, x2 - ox2, my2 - my1, activeBuffer, dirty);
+			continue;
 		}
-
-		// Mark the affected tiles dirty with '2', to force sprites to
-		// redraw.
-		int tileX1 = RF_PixelToTile(rf_spriteErasers[i].pxX);
-		int tileY1 = RF_PixelToTile(rf_spriteErasers[i].pxY);
-		int tileX2 = RF_PixelToTile(rf_spriteErasers[i].pxX + rf_spriteErasers[i].pxW - 1);
-		int tileY2 = RF_PixelToTile(rf_spriteErasers[i].pxY + rf_spriteErasers[i].pxH - 1);
-		if (tileX2 > RF_BUFFER_WIDTH_TILES - 1)
-			tileX2 = RF_BUFFER_WIDTH_TILES - 1;
-		if (tileY2 > RF_BUFFER_HEIGHT_TILES - 1)
-			tileY2 = RF_BUFFER_HEIGHT_TILES - 1;
-		for (int ty = tileY1; ty <= tileY2; ++ty)
-		{
-			int o = RFL_DirtyOffset(tileX1, ty);
-			for (int tx = tileX1; tx <= tileX2; ++tx)
-			{
-				if (!dirty[o])
-					RFL_PushDirty(activeBuffer, o);
-				dirty[o] = 2;
-				if (++o >= RF_BUFFER_SIZE)
-					o = 0;
-			}
-		}
+		RFL_EraseRect(x1, y1, x2 - x1, y2 - y1, activeBuffer, dirty);
 	}
 #endif
 	//Reset
 	rf_freeSpriteEraserIndex[activeBuffer] = 0;
+}
+
+void RF_SetSpriteOpaque(RF_SpriteDrawEntry *drawEntry, int x, int w)
+{
+	if (!drawEntry)
+		return;
+	if (rf_opaqueSprite && rf_opaqueSprite != drawEntry)
+		rf_opaqueSprite->opaqueW = 0;
+	// The art is drawn shift * 2 pixels into the sprite's rectangle.
+	drawEntry->opaqueX = drawEntry->shift * 2 + x;
+	drawEntry->opaqueW = w;
+	rf_opaqueSprite = drawEntry;
 }
 
 void RF_AddSpriteDraw(RF_SpriteDrawEntry **drawEntry, int unitX, int unitY, int chunk, bool allWhite, int zLayer)
@@ -1706,6 +1804,8 @@ void RF_AddSpriteDraw(RF_SpriteDrawEntry **drawEntry, int unitX, int unitY, int 
 	sde->updateCount = VL_GetNumBuffers();
 
 	sde->shift = shift;
+	// Its caller says so again if it is still a solid block.
+	sde->opaqueW = 0;
 
 	*drawEntry = sde;
 }
@@ -1859,6 +1959,9 @@ void RFL_UpdateTiles()
 
 void RF_Refresh()
 {
+#ifdef VL_STDL
+	VL_STDL_BeginDraw();
+#endif
 	RF_PH(6);
 	RFL_AnimateTiles();
 	RF_PH(0);
@@ -1895,7 +1998,10 @@ void RF_Refresh()
 	RF_PH(4);
 	VL_SwapOnNextPresent();
 #ifdef VL_STDL
-	VL_STDL_PaceFrame();
+	if (in_demoState != IN_Demo_Off)
+		VL_STDL_PaceFrame(rf_demoTics, true);
+	else
+		VL_STDL_PaceFrame(rf_minTics, false);
 #endif
 	VL_Present();
 	RF_PH(5);
@@ -1932,6 +2038,15 @@ void RF_Refresh()
 		{
 			CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "VARS: %lu lookups/frame\n",
 				(unsigned long)(ck_varLookups / 64));
+		}
+		{
+			static uint32_t mushDone;
+			uint32_t n = sd_mushCount;
+			if (n - mushDone > 32)
+				mushDone = n - 32;
+			for (; mushDone != n; ++mushDone)
+				CK_Cross_LogMessage(CK_LOG_MSG_NORMAL, "MUSH size %ld block %ld hash %08lx\n",
+					(long)sd_mush[mushDone % 32].size, (long)sd_mush[mushDone % 32].block, (unsigned long)sd_mush[mushDone % 32].hash);
 		}
 		ck_varLookups = 0;
 		vl_stdl_fast = vl_stdl_slow = 0;

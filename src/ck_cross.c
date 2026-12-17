@@ -61,12 +61,18 @@ void CK_PRINTF_FORMAT(2, 3) CK_Cross_LogMessage(CK_Log_Message_Class_T msgClass,
 		fputs(ck_cross_logPrefix[msgClass], ck_cross_logFile);
 		vfprintf(ck_cross_logFile, format, args);
 #ifdef CK_STDL_PROFILE
+		// A frame that wrote to the log is the measurement's, not the
+		// game's: the pacer leaves it out of what it decides from.
+		{
+			extern bool vl_stdl_paceLogged; // id_vl_stdl.c
+			vl_stdl_paceLogged = true;
+		}
 		// The periodic profile lines stay buffered until the next
 		// ordinary message (level loads have several): a flush costs
 		// about 130ms on an 8MHz machine, which in the middle of play
 		// is a stall the measurements then see.
 		if (strncmp(format, "RFMS", 4) && strncmp(format, "PLAY", 4) && strncmp(format, "VARS", 4)
-			&& strncmp(format, "FPS", 3) && strncmp(format, "CADENCE", 7) && strncmp(format, "PAGEHASH", 8) && strncmp(format, "FRM ", 4))
+			&& strncmp(format, "FPS", 3) && strncmp(format, "CADENCE", 7) && strncmp(format, "PAGEHASH", 8) && strncmp(format, "FRM ", 4) && strncmp(format, "GLITCH", 6) && strncmp(format, "MUSH", 4))
 #endif
 		fflush(ck_cross_logFile);
 	}

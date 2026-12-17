@@ -990,7 +990,9 @@ const char *IN_JoyConfNames[] = {
 
 int IN_GetJoyConf(IN_JoyConfItem item)
 {
-	return CFG_GetConfigInt(IN_JoyConfNames[item], item);
+	// Read several times a frame while a joystick is in use.
+	static CFG_Cache cache[sizeof(IN_JoyConfNames) / sizeof(IN_JoyConfNames[0])];
+	return CFG_GetCachedInt(&cache[item], IN_JoyConfNames[item], item);
 }
 
 void IN_SetJoyConf(IN_JoyConfItem item, int value)

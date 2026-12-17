@@ -404,11 +404,47 @@ static void SD_AL_Reset()
 	sd_backend->unlock();
 }
 
+#ifdef CK_STDL_PROFILE
+// A check that the music comes out the same however its ticks are
+// served: a hash of every register write with the track time it was
+// made at, kept for each whole 2048 ticks of a track (3.7 seconds) and
+// printed from the main line as "MUSH". The same block of the same
+// track must hash the same in every build.
+uint32_t sd_musHash = 5381;
+#define SD_MUSH_RECORDS 32
+struct
+{
+	int32_t size;
+	int32_t block;
+	uint32_t hash;
+} sd_mush[SD_MUSH_RECORDS];
+volatile uint32_t sd_mushCount;
+static void SD_MusCheck(int32_t before)
+{
+	if ((before >> 11) == (sd_music_currentTime >> 11))
+		return;
+	if ((sd_music_currentTime >> 11) == (before >> 11) + 1)
+	{
+		uint32_t i = sd_mushCount % SD_MUSH_RECORDS;
+		sd_mush[i].size = sd_music_trackSize;
+		sd_mush[i].block = before >> 11;
+		sd_mush[i].hash = sd_musHash;
+		sd_mushCount++;
+	}
+	sd_musHash = 5381;
+}
+#else
+#define SD_MusCheck(before)
+#endif
+
 // Callback for Adlib/IMF music playback.
 static void SD_AL_MusicService()
 {
 	if (!sd_musicStarted)
 		return;
+#ifdef CK_STDL_PROFILE
+	int32_t before = sd_music_currentTime;
+#endif
 
 	while (sd_music_currentIndex < sd_music_trackSize)
 	{
@@ -421,14 +457,21 @@ static void SD_AL_MusicService()
 		timeDelta |= (sd_music_data[sd_music_currentIndex++]) << 8;
 
 		sd_backend->alOut(reg, val);
+#ifdef CK_STDL_PROFILE
+		sd_musHash = sd_musHash * 33 + (((uint32_t)sd_music_currentTime << 16) | ((uint32_t)reg << 8) | val);
+#endif
 		sd_music_nextEventTime += timeDelta;
 	}
 	sd_music_currentTime++;
+	SD_MusCheck(before);
 	if (sd_music_currentIndex >= sd_music_trackSize)
 	{
 		sd_music_currentIndex = 0;
 		sd_music_currentTime = 0;
 		sd_music_nextEventTime = 0;
+#ifdef CK_STDL_PROFILE
+		sd_musHash = 5381;
+#endif
 	}
 }
 
@@ -734,6 +777,9 @@ void SD_StartMusic(SD_MusicTrack *music)
 		sd_music_currentIndex = 0;
 		sd_music_nextEventTime = 0;
 		sd_music_currentTime = 0;
+#ifdef CK_STDL_PROFILE
+		sd_musHash = 5381;
+#endif
 		sd_backend->unlock();
 		if (!in_Paused)
 			SD_MusicOn();
@@ -754,9 +800,10 @@ bool SD_MusicPlaying()
 }
 
 // The timer service.
+static uint16_t sd_t0Count = 1;
+#define count sd_t0Count
 void SDL_t0Service(void)
 {
-	static uint16_t count = 1;
 	if (sd_musicMode == smm_AdLib)
 	{
 		SD_AL_MusicService();
@@ -799,6 +846,56 @@ void SDL_t0Service(void)
 			break;
 		}
 	}
+}
+#undef count
+
+// The timer ticks at 560Hz while music plays, and most ticks do nothing
+// but count: a music event comes every few of them and a sound effect
+// steps every fourth. A backend that serves several ticks at once (the
+// ST's does eleven a vertical blank) can ask for the idle ones in one
+// go: this advances by up to n ticks on which SDL_t0Service would only
+// have counted, and returns how many, 0 when the next tick has work and
+// wants SDL_t0Service itself. Each tick's effect is as it was.
+int SDL_t0ServiceIdle(int n)
+{
+	if (sd_musicMode != smm_AdLib || n <= 0)
+		return 0;
+	if (sd_musicStarted)
+	{
+		// The end of a track is SDL_t0Service's to handle.
+		if (sd_music_currentIndex >= sd_music_trackSize)
+			return 0;
+		// The ticks before the next event's time.
+		int32_t wait = (int32_t)sd_music_nextEventTime - (int32_t)sd_music_currentTime;
+		if (wait <= 0)
+			return 0;
+		if (wait < n)
+			n = (int)wait;
+	}
+	// A sound effect steps on the tick that takes the count to a multiple
+	// of four.
+	if ((sd_soundMode == sdm_PC && sd_pc_currentSfxData) || (sd_soundMode == sdm_AdLib && sd_al_currentSfxData))
+	{
+		int wait = 3 - (sd_t0Count & 3);
+		if (!wait)
+			return 0;
+		if (wait < n)
+			n = wait;
+	}
+	// The time count goes up on each tick that takes the count to a
+	// multiple of eight (65536, where the count wraps, is one).
+	uint32_t c = sd_t0Count;
+	sd_timeCount += ((c + (uint32_t)n) >> 3) - (c >> 3);
+	sd_t0Count = (uint16_t)(c + (uint32_t)n);
+	if (sd_musicStarted)
+	{
+#ifdef CK_STDL_PROFILE
+		int32_t before = sd_music_currentTime;
+#endif
+		sd_music_currentTime += n;
+		SD_MusCheck(before);
+	}
+	return n;
 }
 
 
