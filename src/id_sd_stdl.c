@@ -198,39 +198,10 @@ static void SD_STDL_Startup(void)
 	sd_stdl_up = true;
 }
 
-// The sound service takes a few milliseconds of some vertical blanks,
-// and TOS runs its VBL queue in slot order. STDL's hardware scrolling
-// sets the Shifter's scroll registers from a slot of its own, which it
-// takes at the first scrolled frame, long after the sound's: behind a
-// long service it finds the picture already being fetched, shows a
-// frame a blank late and may show its top lines with the old scroll.
-// So once that slot is taken, the service moves behind it: out of its
-// slot, a callback that does nothing into the slot it left, and back in
-// at the next free one. The ticks of the moment in between are kept
-// (sd_stdl_acc) and played at the next blank.
-static bool sd_stdl_requeued;
-
-static void SD_STDL_Placeholder(void)
-{
-}
-
-void SD_STDL_RequeueVBL(void)
-{
-	if (!sd_stdl_up || sd_stdl_requeued)
-		return;
-	sd_stdl_requeued = true;
-	STDL_RemoveVBL(SD_STDL_VBL);
-	STDL_AddVBL(SD_STDL_Placeholder);
-	if (STDL_AddVBL(SD_STDL_VBL) < 0)
-		CK_Cross_LogMessage(CK_LOG_MSG_ERROR, "SD_STDL_RequeueVBL: %s\n", STDL_GetError());
-}
-
 static void SD_STDL_Shutdown(void)
 {
 	if (!sd_stdl_up)
 		return;
-	STDL_RemoveVBL(SD_STDL_Placeholder);
-	sd_stdl_requeued = false;
 	STDL_RemoveVBL(SD_STDL_VBL);
 	STDL_OplReset();
 	STDL_ToneOff(SD_STDL_SPEAKER_SLOT);

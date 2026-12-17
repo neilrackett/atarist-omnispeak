@@ -7,8 +7,9 @@ Technical notes for anyone working on the port. The player's guide is
 
 Cross-compiles with `m68k-atari-mint-gcc` via
 [atarist-toolkit-docker](https://github.com/sidecartridge/atarist-toolkit-docker).
-STDL comes from the `stdl/` submodule (pinned at v1.42.0, which brought
-MD/SideBlaster's OPL3; v1.14.0 brought the hardware-scroll module, the
+STDL comes from the `stdl/` submodule (pinned at v1.42.1, which sets
+the scroll registers ahead of the VBL queue; v1.42.0 brought
+MD/SideBlaster's OPL3, and v1.14.0 the hardware-scroll module, the
 tone device and the OPL translator) and is
 built into `stdl/libstdl.a` automatically:
 
@@ -117,10 +118,7 @@ not pace as a release build does.
   Through the YM a tick's delay is not heard, so there the ticks on
   which nothing is due (no music event, no effect step) are counted in
   one call, `SDL_t0ServiceIdle`: 1.6 service calls a VBL where there
-  were 11.2, for the same register writes. The callback is queued again
-  behind STDL's scroll slot once that exists (`SD_STDL_RequeueVBL`):
-  ahead of it, a long burst let the display start its frame before the
-  scroll registers were written, and the flip waited a VBL more.
+  were 11.2, for the same register writes.
 - Engine changes for the 68000: a table-driven Huffman decoder with a
   68000 assembly inner loop, batched graphics-chunk reads (one GEMDOS
   read per run of chunks), a hashed block index in the memory manager,
@@ -247,8 +245,9 @@ demos, and showed a horizontal split now and then. Measured in play
   attract loop and with the slack cut to two tile rows (149 copy-backs
   in one level, none seen).
 - **Flips a VBL late**, 56 in that run, from the sound burst running
-  ahead of STDL's scroll slot: none since the callback is queued behind
-  it.
+  ahead of STDL's scroll slot. STDL v1.42.1 sets the scroll registers
+  ahead of the VBL queue, and in 120,000 frames of levels 1 and 7 none
+  has been late since; v1.42.0 had 390 there.
 - **The game's step** was the tics its 70 Hz clock had counted, which
   at 3 VBLs a frame is 4, 4, 4, 4, 5: a scroll that jolts every fifth
   frame. A paced frame now moves by the whole number of tics nearest

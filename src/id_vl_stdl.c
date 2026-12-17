@@ -2329,8 +2329,6 @@ bool VL_STDL_SmoothScroll(void)
 // Scrolling and presenting
 // ===================================================================
 
-void SD_STDL_RequeueVBL(void); // id_sd_stdl.c
-
 // Copies a page that has left its travel back to the far end of it.
 static void VL_STDL_CopyBack(VL_STDL_Surface *surf, int p)
 {
@@ -2599,8 +2597,6 @@ static void VL_STDL_Present(void *surface, int scrlX, int scrlY, bool singleBuff
 		}
 		return;
 	}
-	// STDL's scroll slot is in the VBL queue now: the sound goes behind it.
-	SD_STDL_RequeueVBL();
 	// The old front page becomes the drawing target, but it stays on
 	// screen until STDL has programmed the new window; the first write
 	// to it waits (VL_STDL_Writable). Meanwhile the game gets on with its
